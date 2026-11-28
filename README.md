@@ -13,7 +13,7 @@
 - **起转保护**：上电先全速吹 2 秒，确保风扇从静止可靠启动
 - **停转检测**：输出足够但长时间无 TACH 脉冲时自动全速重试，连续失败后进入保护停机
 - **配置持久化**：模式、占空比、目标转速等保存在 NVS，掉电不丢
-- **串口命令行**：通过 UART0（115200）实时查看状态和调整参数
+- **串口命令行**：默认通过 USB Serial/JTAG（ESP32-C3 原生 USB），实时查看状态和调整参数
 
 ## 硬件连接
 
@@ -54,6 +54,19 @@ idf.py -p COMx flash monitor
 ```
 
 退出监视器：`Ctrl + ]`。
+
+### 控制台通道
+
+固件默认把日志和命令行都放在 **USB Serial/JTAG**（ESP32-C3 原生 USB 口），一根 USB 线即可完成烧录、看日志和敲命令。
+
+如果开发板只有 UART0 排针（GPIO21 TX / GPIO20 RX），请在 `sdkconfig.defaults` 中改为：
+
+```ini
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+```
+
+然后删除 `sdkconfig` 并重新 `idf.py set-target esp32c3` 生成配置，再从 UART0 以 115200 波特率连接。
 
 ## 串口命令
 

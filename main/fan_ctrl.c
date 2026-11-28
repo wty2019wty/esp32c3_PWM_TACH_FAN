@@ -41,6 +41,7 @@ static int      s_spinup_ticks = 0;
 static int      s_stall_ticks = 0;
 static int      s_restart_fail = 0;
 static int64_t  s_boot_us = 0;
+static bool     s_protected = false;  /* 停转保护已触发 */
 
 static void set_defaults(void)
 {
@@ -197,6 +198,7 @@ void fan_ctrl_set_mode(fan_mode_t mode)
         s_stall_ticks = 0;
         s_restart_fail = 0;
         s_integ = 0.0f;
+        s_protected = false;
 
         /* 从停机状态恢复时补一次全速起转脉冲 */
         if (old == FAN_MODE_OFF && mode != FAN_MODE_OFF) {
@@ -308,6 +310,7 @@ void fan_ctrl_reset_default(void)
     s_integ = 0.0f;
     s_stall_ticks = 0;
     s_restart_fail = 0;
+    s_protected = false;
     s_spinup_ticks = FAN_RESTART_SPINUP_MS / FAN_CTRL_PERIOD_MS;
     xSemaphoreGive(s_lock);
 
@@ -427,7 +430,7 @@ static void ctrl_step(void)
     switch (s_st.mode) {
     case FAN_MODE_OFF:
         out = 0.0f;
-        s_st.state = FAN_STATE_IDLE;
+        s_st.state = s_protected ? FAN_STATE_STALL : FAN_STATE_IDLE;
         s_integ = 0.0f;
         s_stall_ticks = 0;
         break;
@@ -470,6 +473,7 @@ static void ctrl_step(void)
                 ESP_LOGE(TAG, "连续 %d 次重启失败，进入保护停机", FAN_RESTART_MAX);
                 s_st.mode = FAN_MODE_OFF;
                 s_st.state = FAN_STATE_STALL;
+                s_protected = true;
                 out = 0.0f;
             }
         }

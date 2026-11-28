@@ -72,8 +72,14 @@ void fan_pwm_set_duty(float percent)
         duty = FAN_PWM_DUTY_MAX;
     }
 
-    /* 线程安全版本，可在任意任务中调用 */
-    ledc_set_duty_and_update(FAN_LEDC_MODE, FAN_LEDC_CHANNEL, duty, 0);
+    /*
+     * 直接设置并立即更新。注意不要使用 ledc_set_duty_and_update()：
+     * 该接口在 ESP-IDF v6.x 中依赖 LEDC fade 服务，未安装时会直接报错。
+     * 本驱动的调用方只有控制任务，不存在并发写同一通道的情况。
+     */
+    if (ledc_set_duty(FAN_LEDC_MODE, FAN_LEDC_CHANNEL, duty) == ESP_OK) {
+        ledc_update_duty(FAN_LEDC_MODE, FAN_LEDC_CHANNEL);
+    }
 }
 
 float fan_pwm_get_duty(void)
