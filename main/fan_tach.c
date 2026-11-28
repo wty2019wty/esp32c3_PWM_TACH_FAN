@@ -13,6 +13,7 @@
 #include "driver/gpio.h"
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 
 #include <string.h>
@@ -23,6 +24,11 @@ static const char *TAG = "fan_tach";
 static volatile uint32_t s_pulse_cnt = 0;
 static portMUX_TYPE      s_isr_mux = portMUX_INITIALIZER_UNLOCKED;
 
+/* 上一次有效脉冲的时间戳（微秒），用于 ISR 内软件毛刺滤波 */
+static int64_t s_last_pulse_us = 0;
+/* 最小脉冲间隔（微秒），小于该间隔的重复边沿视为毛刺 */
+#define FAN_TACH_GLITCH_US  ((FAN_TACH_GLITCH_NS + 999) / 1000)
+
 /* 滑动窗口：保存最近若干个控制周期的脉冲数 */
 static uint32_t s_hist[FAN_TACH_WINDOW_SLOTS];
 static int      s_hist_idx = 0;
@@ -30,13 +36,18 @@ static int      s_hist_cnt = 0;
 static uint32_t s_last_pulses = 0;
 
 /**
- * @brief TACH 下降沿中断：仅做计数，保持 ISR 尽量短
+ * @brief TACH 下降沿中断：毛刺过滤 + 计数，保持 ISR 尽量短
  */
 static void IRAM_ATTR fan_tach_isr(void *arg)
 {
     (void)arg;
+    int64_t now = esp_timer_get_time();
+
     portENTER_CRITICAL_ISR(&s_isr_mux);
-    s_pulse_cnt++;
+    if (now - s_last_pulse_us >= (int64_t)FAN_TACH_GLITCH_US) {
+        s_last_pulse_us = now;
+        s_pulse_cnt++;
+    }
     portEXIT_CRITICAL_ISR(&s_isr_mux);
 }
 
@@ -74,10 +85,15 @@ esp_err_t fan_tach_init(void)
     memset(s_hist, 0, sizeof(s_hist));
     s_hist_idx = 0;
     s_hist_cnt = 0;
-    s_pulse_cnt = 0;
+    s_last_pulses = 0;
 
-    ESP_LOGI(TAG, "TACH 已就绪: GPIO%d, 每转 %d 脉冲, 1 秒滑动窗口",
-             FAN_TACH_GPIO, FAN_TACH_PULSES_PER_REV);
+    portENTER_CRITICAL(&s_isr_mux);
+    s_pulse_cnt = 0;
+    s_last_pulse_us = 0;
+    portEXIT_CRITICAL(&s_isr_mux);
+
+    ESP_LOGI(TAG, "TACH 已就绪: GPIO%d, 每转 %d 脉冲, 1 秒滑动窗口, 毛刺滤波 %d ns",
+             FAN_TACH_GPIO, FAN_TACH_PULSES_PER_REV, FAN_TACH_GLITCH_NS);
     return ESP_OK;
 }
 
@@ -85,6 +101,7 @@ void fan_tach_reset(void)
 {
     portENTER_CRITICAL(&s_isr_mux);
     s_pulse_cnt = 0;
+    s_last_pulse_us = 0;
     portEXIT_CRITICAL(&s_isr_mux);
 
     memset(s_hist, 0, sizeof(s_hist));
@@ -108,10 +125,6 @@ uint32_t fan_tach_update(void)
     s_hist_idx = (s_hist_idx + 1) % FAN_TACH_WINDOW_SLOTS;
     if (s_hist_cnt < FAN_TACH_WINDOW_SLOTS) {
         s_hist_cnt++;
-    }
-
-    if (s_hist_cnt == 0) {
-        return 0;
     }
 
     uint32_t total = 0;

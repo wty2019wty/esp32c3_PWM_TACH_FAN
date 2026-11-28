@@ -26,6 +26,7 @@
 #include <string.h>
 #include <stdbool.h>
 #include <inttypes.h>
+#include <math.h>
 
 #include "esp_console.h"
 #include "esp_log.h"
@@ -57,7 +58,7 @@ static bool parse_float_arg(const char *s, float *out)
 {
     char *end = NULL;
     float v = strtof(s, &end);
-    if (end == s || *end != '\0') {
+    if (end == s || *end != '\0' || !isfinite(v)) {
         return false;
     }
     *out = v;
@@ -66,6 +67,10 @@ static bool parse_float_arg(const char *s, float *out)
 
 static bool parse_uint_arg(const char *s, uint32_t *out)
 {
+    /* strtoul 会把 "-1" 解析成很大的无符号数，这里显式拒绝负号 */
+    if (s[0] == '-') {
+        return false;
+    }
     char *end = NULL;
     unsigned long v = strtoul(s, &end, 10);
     if (end == s || *end != '\0') {
@@ -150,7 +155,7 @@ static int cmd_fan(int argc, char **argv)
         fan_status_t st;
         fan_ctrl_get_status(&st);
 
-        char buf[1024];
+        char buf[1536];
         int len = snprintf(buf, sizeof(buf),
             "{\"mode\":\"%s\",\"state\":\"%s\",\"rpm\":%" PRIu32 ",\"target\":%" PRIu32
             ",\"duty\":%.1f,\"manual\":%.1f,\"min_duty\":%.1f,\"pmin\":%" PRIu32
@@ -165,9 +170,9 @@ static int cmd_fan(int argc, char **argv)
 
         if (len < 0) {
             len = 0;
-        }
-        if (len > (int)sizeof(buf)) {
-            len = (int)sizeof(buf);
+        } else if (len >= (int)sizeof(buf)) {
+            /* snprintf 返回的是期望长度，实际已截断，钳到最后一个有效字符 */
+            len = (int)sizeof(buf) - 1;
         }
 
         int n = fan_ctrl_get_point_count();
@@ -179,17 +184,18 @@ static int cmd_fan(int argc, char **argv)
             if (!fan_ctrl_get_point(i, &p)) {
                 continue;
             }
-            int w = snprintf(buf + len, sizeof(buf) - (size_t)len,
+            int avail = (int)sizeof(buf) - len;
+            int w = snprintf(buf + len, (size_t)avail,
                              "%s{\"d\":%.1f,\"r\":%" PRIu32 "}",
                              (i == 0) ? "" : ",", p.duty, p.rpm);
             if (w < 0) {
                 break;
             }
-            len += w;
-            if (len >= (int)sizeof(buf)) {
-                len = (int)sizeof(buf) - 1;
+            if (w >= avail) {
+                /* 空间不足，放弃该点，保证输出仍是完整 JSON */
                 break;
             }
+            len += w;
         }
 
         if (len < (int)sizeof(buf) - 2) {
@@ -226,20 +232,18 @@ static int cmd_fan(int argc, char **argv)
             printf("用法: fan duty <0-100>\n");
             return 1;
         }
-        fan_ctrl_set_manual_duty(pct);
-        fan_ctrl_set_mode(FAN_MODE_MANUAL);
+        fan_ctrl_set_manual_mode(pct);
         printf("手动占空比已设为 %.1f%%\n", pct);
         return 0;
     }
 
     if (strcmp(sub, "rpm") == 0) {
         uint32_t rpm;
-        if (argc < 3 || !parse_uint_arg(argv[2], &rpm)) {
-            printf("用法: fan rpm <target>\n");
+        if (argc < 3 || !parse_uint_arg(argv[2], &rpm) || rpm > FAN_RPM_MAX_INPUT) {
+            printf("用法: fan rpm <0-%d>\n", FAN_RPM_MAX_INPUT);
             return 1;
         }
-        fan_ctrl_set_target_rpm(rpm);
-        fan_ctrl_set_mode(FAN_MODE_AUTO);
+        fan_ctrl_set_auto_target(rpm);
 
         fan_status_t st;
         fan_ctrl_get_status(&st);
@@ -290,8 +294,9 @@ static int cmd_fan(int argc, char **argv)
             if (argc < 5 ||
                 !parse_float_arg(argv[3], &duty) ||
                 !parse_uint_arg(argv[4], &rpm) ||
-                duty < 0.0f || duty > 100.0f || rpm == 0) {
-                printf("用法: fan point add <duty 0-100> <rpm>\n");
+                duty < 0.0f || duty > 100.0f ||
+                rpm == 0 || rpm > FAN_RPM_MAX_INPUT) {
+                printf("用法: fan point add <duty 0-100> <rpm 1-%d>\n", FAN_RPM_MAX_INPUT);
                 return 1;
             }
             esp_err_t err = fan_ctrl_add_point(duty, rpm);

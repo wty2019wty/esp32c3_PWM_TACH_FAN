@@ -17,6 +17,7 @@
 
 #include <string.h>
 #include <inttypes.h>
+#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -62,6 +63,7 @@ static TaskHandle_t      s_task = NULL;
 static float    s_integ = 0.0f;
 static int      s_spinup_ticks = 0;
 static int      s_stall_ticks = 0;
+static int      s_run_ok_ticks = 0;   /* 重启后转速连续正常的周期数，用于确认恢复 */
 static int      s_restart_fail = 0;
 static int64_t  s_boot_us = 0;
 static bool     s_protected = false;  /* 停转保护已触发 */
@@ -83,6 +85,7 @@ static uint32_t     s_cal_target = 0;      /* 校准闭环目标转速 */
 static float        s_cal_duty_base = 0.0f; /* 该点开环基准占空比 */
 static float        s_cal_integ = 0.0f;     /* 校准闭环积分 */
 static float        s_cal_duty = 0.0f;
+static int          s_cal_stall_ticks = 0;  /* 校准堵转保护计数 */
 static fan_mode_t   s_cal_prev_mode = FAN_MODE_MANUAL;
 static fan_point_t  s_cal_result[FAN_CAL_MAX_SAMPLES];
 
@@ -158,10 +161,16 @@ static void pts_clamp_target(void)
     }
 }
 
+/* 点表快照：把 NVS 写入移到锁外，避免 Flash 操作阻塞控制任务 */
+typedef struct {
+    fan_point_t points[FAN_MAX_POINTS];
+    int         count;
+} fan_pts_snapshot_t;
+
 /**
- * @brief 把当前点表写入 NVS（调用前需持有 s_lock）
+ * @brief 把指定点表快照写入 NVS（不要求持有 s_lock）
  */
-static bool pts_save_locked(void)
+static bool pts_save_snapshot(const fan_pts_snapshot_t *snap)
 {
     nvs_handle_t handle;
     esp_err_t err = nvs_open(FAN_NVS_NAMESPACE, NVS_READWRITE, &handle);
@@ -170,10 +179,10 @@ static bool pts_save_locked(void)
         return false;
     }
 
-    err = nvs_set_u8(handle, "pnt_cnt", (uint8_t)s_point_cnt);
+    err = nvs_set_u8(handle, "pnt_cnt", (uint8_t)snap->count);
     if (err == ESP_OK) {
-        err = nvs_set_blob(handle, "points", s_points,
-                           sizeof(fan_point_t) * (size_t)s_point_cnt);
+        err = nvs_set_blob(handle, "points", snap->points,
+                           sizeof(fan_point_t) * (size_t)snap->count);
     }
     if (err == ESP_OK) {
         err = nvs_commit(handle);
@@ -185,6 +194,19 @@ static bool pts_save_locked(void)
         return false;
     }
     return true;
+}
+
+/**
+ * @brief 把当前点表写入 NVS（调用前需持有 s_lock）
+ *
+ * 仅用于校准完成等已持有锁的内部路径；对外接口请使用快照在锁外写入。
+ */
+static bool pts_save_locked(void)
+{
+    fan_pts_snapshot_t snap;
+    snap.count = s_point_cnt;
+    memcpy(snap.points, s_points, sizeof(fan_point_t) * (size_t)s_point_cnt);
+    return pts_save_snapshot(&snap);
 }
 
 /**
@@ -331,18 +353,16 @@ esp_err_t fan_ctrl_init(void)
 
 /* ---------------- 模式/参数设置接口 ---------------- */
 
-void fan_ctrl_set_mode(fan_mode_t mode)
+/**
+ * @brief 切换模式并复位相关运行状态（调用前需持有 s_lock）
+ */
+static void set_mode_locked(fan_mode_t mode)
 {
-    if (mode > FAN_MODE_AUTO || s_lock == NULL) {
-        return;
-    }
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-
     /* 校准期间切换模式视为取消校准 */
     if (s_cal_state != CAL_NONE) {
         s_cal_state = CAL_NONE;
         s_st.calibrating = false;
+        s_cal_stall_ticks = 0;
         ESP_LOGW(TAG, "自动校准已取消");
     }
 
@@ -350,6 +370,7 @@ void fan_ctrl_set_mode(fan_mode_t mode)
     if (old != mode) {
         s_st.mode = mode;
         s_stall_ticks = 0;
+        s_run_ok_ticks = 0;
         s_restart_fail = 0;
         s_integ = 0.0f;
         s_protected = false;
@@ -365,7 +386,17 @@ void fan_ctrl_set_mode(fan_mode_t mode)
         ESP_LOGI(TAG, "控制模式切换: %s -> %s",
                  fan_mode_to_str(old), fan_mode_to_str(mode));
     }
+}
 
+void fan_ctrl_set_mode(fan_mode_t mode)
+{
+    if ((int)mode < (int)FAN_MODE_OFF || (int)mode > (int)FAN_MODE_AUTO ||
+        s_lock == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    set_mode_locked(mode);
     xSemaphoreGive(s_lock);
 }
 
@@ -382,6 +413,10 @@ fan_mode_t fan_ctrl_get_mode(void)
 
 void fan_ctrl_set_manual_duty(float pct)
 {
+    /* NaN/Inf 会污染控制链，直接忽略 */
+    if (!isfinite(pct)) {
+        return;
+    }
     if (pct < 0.0f) {
         pct = 0.0f;
     } else if (pct > 100.0f) {
@@ -395,21 +430,64 @@ void fan_ctrl_set_manual_duty(float pct)
     }
 }
 
+void fan_ctrl_set_manual_mode(float pct)
+{
+    if (!isfinite(pct) || s_lock == NULL) {
+        return;
+    }
+    if (pct < 0.0f) {
+        pct = 0.0f;
+    } else if (pct > 100.0f) {
+        pct = 100.0f;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_st.manual_duty = pct;
+    set_mode_locked(FAN_MODE_MANUAL);
+    xSemaphoreGive(s_lock);
+}
+
+/**
+ * @brief 设置目标转速并按点表范围钳位（调用前需持有 s_lock）
+ */
+static void set_target_rpm_locked(uint32_t rpm)
+{
+    uint32_t lo = pts_low_rpm();
+    uint32_t hi = pts_high_rpm();
+    if (rpm < lo) {
+        rpm = lo;
+    }
+    if (rpm > hi) {
+        rpm = hi;
+    }
+    s_st.target_rpm = rpm;
+}
+
 void fan_ctrl_set_target_rpm(uint32_t rpm)
 {
+    if (rpm > FAN_RPM_MAX_INPUT) {
+        rpm = FAN_RPM_MAX_INPUT;
+    }
     if (s_lock != NULL) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        uint32_t lo = pts_low_rpm();
-        uint32_t hi = pts_high_rpm();
-        if (rpm < lo) {
-            rpm = lo;
-        }
-        if (rpm > hi) {
-            rpm = hi;
-        }
-        s_st.target_rpm = rpm;
+        set_target_rpm_locked(rpm);
         xSemaphoreGive(s_lock);
     }
+}
+
+void fan_ctrl_set_auto_target(uint32_t rpm)
+{
+    if (rpm > FAN_RPM_MAX_INPUT) {
+        rpm = FAN_RPM_MAX_INPUT;
+    }
+    if (s_lock == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    set_target_rpm_locked(rpm);
+    set_mode_locked(FAN_MODE_AUTO);
+    xSemaphoreGive(s_lock);
 }
 
 void fan_ctrl_get_status(fan_status_t *out)
@@ -437,11 +515,20 @@ void fan_ctrl_reset_default(void)
     }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    /* 保留累计重启次数和运行时长，避免恢复默认时把统计信息也清掉 */
+    uint32_t keep_restarts = s_st.restart_count;
+    uint32_t keep_uptime   = s_st.run_time_s;
+
     set_defaults();
+    s_st.restart_count = keep_restarts;
+    s_st.run_time_s    = keep_uptime;
+
     pts_set_default();
     pts_clamp_target();
     s_integ = 0.0f;
     s_stall_ticks = 0;
+    s_run_ok_ticks = 0;
     s_restart_fail = 0;
     s_protected = false;
     s_spinup_ticks = FAN_RESTART_SPINUP_MS / FAN_CTRL_PERIOD_MS;
@@ -449,8 +536,16 @@ void fan_ctrl_reset_default(void)
         s_cal_state = CAL_NONE;
         s_st.calibrating = false;
     }
-    pts_save_locked();
+    s_cal_stall_ticks = 0;
+
+    fan_pts_snapshot_t snap;
+    snap.count = s_point_cnt;
+    memcpy(snap.points, s_points, sizeof(fan_point_t) * (size_t)s_point_cnt);
+
     xSemaphoreGive(s_lock);
+
+    /* NVS 写入放在锁外，避免阻塞控制任务 */
+    pts_save_snapshot(&snap);
 
     ESP_LOGI(TAG, "已恢复出厂默认参数和默认点表");
 }
@@ -517,7 +612,7 @@ bool fan_ctrl_get_point(int index, fan_point_t *out)
 
 esp_err_t fan_ctrl_add_point(float duty, uint32_t rpm)
 {
-    if (s_lock == NULL || rpm == 0) {
+    if (s_lock == NULL || rpm == 0 || rpm > FAN_RPM_MAX_INPUT || !isfinite(duty)) {
         return ESP_ERR_INVALID_ARG;
     }
     if (duty < 0.0f) {
@@ -529,20 +624,21 @@ esp_err_t fan_ctrl_add_point(float duty, uint32_t rpm)
     xSemaphoreTake(s_lock, portMAX_DELAY);
 
     /* 转速相近的点视为同一工作点，更新其占空比 */
-    int diff;
     for (int i = 0; i < s_point_cnt; i++) {
-        diff = (int)s_points[i].rpm - (int)rpm;
-        if (diff < 0) {
-            diff = -diff;
-        }
+        uint32_t diff = (s_points[i].rpm > rpm) ? (s_points[i].rpm - rpm)
+                                                : (rpm - s_points[i].rpm);
         if (diff <= 5) {
             s_points[i].duty = duty;
             s_points[i].rpm = rpm;
             pts_sort();
             pts_clamp_target();
-            esp_err_t err = pts_save_locked() ? ESP_OK : ESP_FAIL;
+
+            fan_pts_snapshot_t snap;
+            snap.count = s_point_cnt;
+            memcpy(snap.points, s_points, sizeof(fan_point_t) * (size_t)s_point_cnt);
             xSemaphoreGive(s_lock);
-            return err;
+
+            return pts_save_snapshot(&snap) ? ESP_OK : ESP_FAIL;
         }
     }
 
@@ -556,9 +652,13 @@ esp_err_t fan_ctrl_add_point(float duty, uint32_t rpm)
     s_point_cnt++;
     pts_sort();
     pts_clamp_target();
-    esp_err_t err = pts_save_locked() ? ESP_OK : ESP_FAIL;
+
+    fan_pts_snapshot_t snap;
+    snap.count = s_point_cnt;
+    memcpy(snap.points, s_points, sizeof(fan_point_t) * (size_t)s_point_cnt);
     xSemaphoreGive(s_lock);
-    return err;
+
+    return pts_save_snapshot(&snap) ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t fan_ctrl_del_point(int index)
@@ -583,9 +683,12 @@ esp_err_t fan_ctrl_del_point(int index)
     }
     pts_clamp_target();
 
-    esp_err_t err = pts_save_locked() ? ESP_OK : ESP_FAIL;
+    fan_pts_snapshot_t snap;
+    snap.count = s_point_cnt;
+    memcpy(snap.points, s_points, sizeof(fan_point_t) * (size_t)s_point_cnt);
     xSemaphoreGive(s_lock);
-    return err;
+
+    return pts_save_snapshot(&snap) ? ESP_OK : ESP_FAIL;
 }
 
 void fan_ctrl_reset_points(void)
@@ -596,8 +699,13 @@ void fan_ctrl_reset_points(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     pts_set_default();
     pts_clamp_target();
-    pts_save_locked();
+
+    fan_pts_snapshot_t snap;
+    snap.count = s_point_cnt;
+    memcpy(snap.points, s_points, sizeof(fan_point_t) * (size_t)s_point_cnt);
     xSemaphoreGive(s_lock);
+
+    pts_save_snapshot(&snap);
     ESP_LOGI(TAG, "点表已恢复出厂默认值");
 }
 
@@ -695,6 +803,30 @@ static float cal_pi(uint32_t rpm, float dt)
 }
 
 /**
+ * @brief 校准中止：安全停机并打印原因（调用前需持有 s_lock）
+ *
+ * 用于检测到堵转或起转无转速等异常场景，避免校准过程持续给堵转风扇通电。
+ */
+static void cal_abort(const char *reason, uint32_t rpm)
+{
+    ESP_LOGE(TAG, "自动校准中止: %s (rpm=%" PRIu32 ")，进入保护停机", reason, rpm);
+
+    s_cal_state = CAL_NONE;
+    s_cal_stall_ticks = 0;
+    s_st.calibrating = false;
+    s_st.mode = FAN_MODE_OFF;
+    s_st.state = FAN_STATE_STALL;
+    s_st.duty = 0.0f;
+    s_protected = true;
+    s_integ = 0.0f;
+    s_spinup_ticks = 0;
+    s_stall_ticks = 0;
+    s_run_ok_ticks = 0;
+
+    fan_pwm_set_duty(0.0f);
+}
+
+/**
  * @brief 校准结束：过滤无效点、覆盖点表、保存并恢复原模式（调用前需持有 s_lock）
  */
 static void cal_finish(void)
@@ -724,6 +856,7 @@ static void cal_finish(void)
     }
 
     s_cal_state = CAL_NONE;
+    s_cal_stall_ticks = 0;
     s_st.calibrating = false;
     s_st.mode = s_cal_prev_mode;
     s_st.state = FAN_STATE_RUNNING;
@@ -744,6 +877,25 @@ static void cal_step(uint32_t rpm)
     const float dt = (float)FAN_CTRL_PERIOD_MS / 1000.0f;
     float out;
 
+    /*
+     * 校准堵转保护：输出占空比足够大却持续无转速时立即中止。
+     * 低占空比点（如 20%）本身可能就是无效工作点，不参与该判定，
+     * 只对 FAN_CAL_STALL_DUTY 以上的输出做保护。
+     */
+    if (s_cal_state != CAL_SPINUP && s_cal_state != CAL_NONE &&
+        s_st.duty >= FAN_CAL_STALL_DUTY) {
+        if (rpm < FAN_STALL_RPM) {
+            if (++s_cal_stall_ticks >= FAN_CAL_STALL_TICKS) {
+                cal_abort("输出占空比高但持续无转速", rpm);
+                return;
+            }
+        } else {
+            s_cal_stall_ticks = 0;
+        }
+    } else {
+        s_cal_stall_ticks = 0;
+    }
+
     s_st.state = FAN_STATE_CALIBRATING;
 
     switch (s_cal_state) {
@@ -751,6 +903,11 @@ static void cal_step(uint32_t rpm)
         fan_pwm_set_duty(100.0f);
         s_st.duty = 100.0f;
         if (++s_cal_ticks >= FAN_CAL_SPINUP_MS / FAN_CTRL_PERIOD_MS) {
+            /* 全速起转后仍无转速，说明 TACH 异常或风扇卡死，不再继续校准 */
+            if (rpm < FAN_STALL_RPM) {
+                cal_abort("起转结束仍无转速，请检查 TACH 接线", rpm);
+                return;
+            }
             s_cal_ticks = 0;
             s_cal_index = 0;
             s_st.cal_done = 0;
@@ -858,12 +1015,14 @@ esp_err_t fan_ctrl_start_calibration(int samples)
     s_cal_target = 0;
     s_cal_duty_base = 0.0f;
     s_cal_integ = 0.0f;
+    s_cal_stall_ticks = 0;
     s_cal_state = CAL_SPINUP;
     s_st.calibrating = true;
     s_st.cal_total = (uint8_t)samples;
     s_st.cal_done = 0;
     s_spinup_ticks = 0;
     s_stall_ticks = 0;
+    s_run_ok_ticks = 0;
     s_restart_fail = 0;
     s_st.state = FAN_STATE_CALIBRATING;
     s_st.duty = 100.0f;
@@ -889,8 +1048,10 @@ void fan_ctrl_cancel_calibration(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_cal_state != CAL_NONE) {
         s_cal_state = CAL_NONE;
+        s_cal_stall_ticks = 0;
         s_st.calibrating = false;
         s_st.mode = s_cal_prev_mode;
+        s_st.state = FAN_STATE_RUNNING;
         s_integ = 0.0f;
         s_spinup_ticks = FAN_RESTART_SPINUP_MS / FAN_CTRL_PERIOD_MS;
         ESP_LOGW(TAG, "自动校准已取消");
@@ -981,7 +1142,12 @@ static void ctrl_step(void)
         s_spinup_ticks--;
         s_st.duty = 100.0f;
         s_st.state = FAN_STATE_SPINUP;
-        s_integ = 100.0f;
+        /*
+         * 起转结束时由前馈接管稳态，积分项清零即可实现无扰切换。
+         * 这里若把积分写成 100，会在切入闭环后造成明显的满速冲高。
+         */
+        s_integ = 0.0f;
+        s_run_ok_ticks = 0;
         fan_pwm_set_duty(s_st.duty);
         xSemaphoreGive(s_lock);
         return;
@@ -1011,16 +1177,26 @@ static void ctrl_step(void)
     /* 停转/堵转检测：输出足够但长时间没有 TACH 脉冲 */
     if (s_st.mode != FAN_MODE_OFF && out > FAN_STALL_MIN_DUTY) {
         if (rpm < FAN_STALL_RPM) {
+            s_run_ok_ticks = 0;
             if (s_stall_ticks < 1000000) {
                 s_stall_ticks++;
             }
         } else {
             s_stall_ticks = 0;
-            s_restart_fail = 0;
+            /*
+             * 重启后 TACH 窗口里还残留起转阶段的全速脉冲，不能凭一次读数就认定恢复。
+             * 只有连续 FAN_STALL_TICKS 个周期转速都正常，才清零失败计数。
+             */
+            if (s_run_ok_ticks < FAN_STALL_TICKS) {
+                s_run_ok_ticks++;
+            } else {
+                s_restart_fail = 0;
+            }
         }
 
         if (s_stall_ticks >= FAN_STALL_TICKS) {
             s_stall_ticks = 0;
+            s_run_ok_ticks = 0;
             s_restart_fail++;
             s_st.restart_count++;
 
@@ -1039,6 +1215,7 @@ static void ctrl_step(void)
         }
     } else {
         s_stall_ticks = 0;
+        s_run_ok_ticks = 0;
     }
 
     s_st.duty = out;
@@ -1070,10 +1247,27 @@ static void fan_ctrl_task(void *arg)
     (void)arg;
     s_boot_us = esp_timer_get_time();
 
-    /* 上电先全速运行一段时间，保证风扇从静止可靠起转 */
-    ESP_LOGI(TAG, "上电起转: 全速输出 %d ms", FAN_SPINUP_MS);
-    fan_pwm_set_duty(100.0f);
-    vTaskDelay(pdMS_TO_TICKS(FAN_SPINUP_MS));
+    /* 读取当前配置的模式：off 模式不应在上电时先全速吹 2 秒 */
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool do_spinup = (s_st.mode != FAN_MODE_OFF);
+    if (do_spinup) {
+        s_st.duty = 100.0f;
+        s_st.state = FAN_STATE_SPINUP;
+    } else {
+        s_st.duty = 0.0f;
+        s_st.state = FAN_STATE_IDLE;
+    }
+    xSemaphoreGive(s_lock);
+
+    if (do_spinup) {
+        /* 上电先全速运行一段时间，保证风扇从静止可靠起转 */
+        ESP_LOGI(TAG, "上电起转: 全速输出 %d ms", FAN_SPINUP_MS);
+        fan_pwm_set_duty(100.0f);
+        vTaskDelay(pdMS_TO_TICKS(FAN_SPINUP_MS));
+    } else {
+        ESP_LOGI(TAG, "上电模式为 off，跳过起转");
+        fan_pwm_set_duty(0.0f);
+    }
 
     /* 清掉起转阶段累积的脉冲，避免首个窗口读数异常 */
     fan_tach_reset();
@@ -1098,6 +1292,9 @@ void fan_ctrl_start(void)
     if (s_task != NULL) {
         return;
     }
-    xTaskCreate(fan_ctrl_task, "fan_ctrl", FAN_TASK_STACK, NULL,
-                FAN_TASK_PRIO, &s_task);
+    if (xTaskCreate(fan_ctrl_task, "fan_ctrl", FAN_TASK_STACK, NULL,
+                    FAN_TASK_PRIO, &s_task) != pdPASS) {
+        ESP_LOGE(TAG, "控制任务创建失败");
+        s_task = NULL;
+    }
 }

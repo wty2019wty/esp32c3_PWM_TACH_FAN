@@ -76,8 +76,14 @@ fan_mode_t fan_ctrl_get_mode(void);
 /** @brief 设置手动占空比（0~100%），不会自动切换模式 */
 void fan_ctrl_set_manual_duty(float pct);
 
+/** @brief 同时设置手动占空比并切换到 manual 模式（原子操作，避免中间态） */
+void fan_ctrl_set_manual_mode(float pct);
+
 /** @brief 设置闭环目标转速，会被限制在点表转速范围内 */
 void fan_ctrl_set_target_rpm(uint32_t rpm);
+
+/** @brief 同时设置闭环目标转速并切换到 auto 模式（原子操作，避免中间态） */
+void fan_ctrl_set_auto_target(uint32_t rpm);
 
 /** @brief 获取状态快照（线程安全） */
 void fan_ctrl_get_status(fan_status_t *out);

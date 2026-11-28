@@ -11,12 +11,33 @@
 #include "driver/ledc.h"
 #include "esp_log.h"
 
+#include <math.h>
+
 static const char *TAG = "fan_pwm";
 
-/* 使用 LEDC 低俗模式（ESP32-C3 只有低速模式） */
+/* 使用 LEDC 低速模式（ESP32-C3 只有低速模式） */
 #define FAN_LEDC_MODE       LEDC_LOW_SPEED_MODE
 #define FAN_LEDC_TIMER      LEDC_TIMER_0
 #define FAN_LEDC_CHANNEL    LEDC_CHANNEL_0
+
+/* 由 FAN_PWM_DUTY_BITS 推导 LEDC 分辨率，避免宏与硬件配置脱钩 */
+#if FAN_PWM_DUTY_BITS == 8
+#define FAN_LEDC_RESOLUTION  LEDC_TIMER_8_BIT
+#elif FAN_PWM_DUTY_BITS == 9
+#define FAN_LEDC_RESOLUTION  LEDC_TIMER_9_BIT
+#elif FAN_PWM_DUTY_BITS == 10
+#define FAN_LEDC_RESOLUTION  LEDC_TIMER_10_BIT
+#elif FAN_PWM_DUTY_BITS == 11
+#define FAN_LEDC_RESOLUTION  LEDC_TIMER_11_BIT
+#elif FAN_PWM_DUTY_BITS == 12
+#define FAN_LEDC_RESOLUTION  LEDC_TIMER_12_BIT
+#elif FAN_PWM_DUTY_BITS == 13
+#define FAN_LEDC_RESOLUTION  LEDC_TIMER_13_BIT
+#elif FAN_PWM_DUTY_BITS == 14
+#define FAN_LEDC_RESOLUTION  LEDC_TIMER_14_BIT
+#else
+#error "FAN_PWM_DUTY_BITS 必须为 8 ~ 14"
+#endif
 
 static volatile float s_duty_pct = 0.0f;
 
@@ -24,7 +45,7 @@ esp_err_t fan_pwm_init(void)
 {
     ledc_timer_config_t timer_cfg = {
         .speed_mode      = FAN_LEDC_MODE,
-        .duty_resolution = LEDC_TIMER_10_BIT,
+        .duty_resolution = FAN_LEDC_RESOLUTION,
         .timer_num       = FAN_LEDC_TIMER,
         .freq_hz         = FAN_PWM_FREQ_HZ,
         .clk_cfg         = LEDC_AUTO_CLK,
@@ -59,6 +80,10 @@ esp_err_t fan_pwm_init(void)
 
 void fan_pwm_set_duty(float percent)
 {
+    /* NaN/Inf 进入占空比换算会产生未定义行为，直接按 0 处理 */
+    if (!isfinite(percent)) {
+        percent = 0.0f;
+    }
     if (percent < 0.0f) {
         percent = 0.0f;
     } else if (percent > 100.0f) {

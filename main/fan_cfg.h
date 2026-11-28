@@ -20,8 +20,12 @@
 /* ===================== TACH 测速 ===================== */
 /** 每转脉冲数，绝大多数 4 线风扇为 2 */
 #define FAN_TACH_PULSES_PER_REV      2
-/** 毛刺滤波宽度（纳秒），滤掉高频干扰 */
+/** 毛刺滤波宽度（纳秒），ISR 内过滤间隔小于该值的重复脉冲 */
 #define FAN_TACH_GLITCH_NS           1000
+
+/* ===================== 输入范围保护 ===================== */
+/** 允许输入的最大转速（RPM），防止异常值进入点表/闭环 */
+#define FAN_RPM_MAX_INPUT            60000
 
 /* ===================== 控制循环 ===================== */
 /** 控制周期（毫秒） */
@@ -40,8 +44,8 @@
 #define FAN_DEFAULT_MODE_MANUAL      1        /* 1 = 手动占空比模式 */
 #define FAN_DEFAULT_DUTY_PCT         60.0f    /* 默认占空比 */
 #define FAN_DEFAULT_TARGET_RPM       1500     /* 闭环默认目标转速 */
-#define FAN_DEFAULT_MIN_RPM          600      /* 点表为空时的兜底下限 */
-#define FAN_DEFAULT_MAX_RPM          3800     /* 点表为空时的兜底上限 */
+#define FAN_DEFAULT_MIN_RPM          600      /* 点表为空时的转速兜底（防御性，正常不可达） */
+#define FAN_DEFAULT_MAX_RPM          3800     /* 点表为空时的转速兜底（防御性，正常不可达） */
 #define FAN_DEFAULT_MIN_DUTY         20.0f    /* 维持运转的最低占空比 % */
 
 /* ===================== 校准点表 ===================== */
@@ -68,13 +72,17 @@
 #define FAN_CAL_PI_INTEG_MAX         15.0f
 /** 自动校准扫描的起始占空比（%），终点固定为 100% */
 #define FAN_CAL_START_DUTY           20.0f
+/** 校准堵转保护：当前点占空比高于该值却持续无转速时判定堵转并中止校准 */
+#define FAN_CAL_STALL_DUTY           50.0f
+/** 校准堵转判定时长（控制周期数，32 x 250ms = 8 秒） */
+#define FAN_CAL_STALL_TICKS          32
 
 /* ===================== 闭环 PI 参数 ===================== */
 #define FAN_PI_KP                    0.03f    /* 比例系数（%/RPM） */
 #define FAN_PI_KI                    0.02f    /* 积分系数（%/(RPM*s)） */
 #define FAN_PI_INTEG_MAX             40.0f    /* 积分限幅（%） */
 #define FAN_PI_ERR_MAX               400.0f   /* 比例项误差限幅（RPM），避免大误差时输出猛打 */
-#define FAN_FF_MAX_DUTY              95.0f    /* 前馈最大占空比（%） */
+#define FAN_FF_MAX_DUTY              95.0f    /* 点表为空时的前馈兜底（防御性，正常不可达） */
 
 /* ===================== 停转检测 ===================== */
 /** 低于该转速视为停转（RPM） */

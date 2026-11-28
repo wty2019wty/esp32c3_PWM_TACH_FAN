@@ -13,7 +13,8 @@ extern "C" {
 /**
  * @brief 初始化并启动串口 REPL 控制台
  *
- * 依赖 CONFIG_ESP_CONSOLE_UART_DEFAULT，命令为 `fan <子命令>`。
+ * 默认走 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG（ESP32-C3 原生 USB），
+ * 也可配置为 CONFIG_ESP_CONSOLE_UART_DEFAULT（UART0）。命令为 `fan <子命令>`。
  *
  * @return ESP_OK 成功
  */
