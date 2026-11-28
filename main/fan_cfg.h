@@ -66,6 +66,7 @@
 #define FAN_PI_KP                    0.03f    /* 比例系数（%/RPM） */
 #define FAN_PI_KI                    0.02f    /* 积分系数（%/(RPM*s)） */
 #define FAN_PI_INTEG_MAX             40.0f    /* 积分限幅（%） */
+#define FAN_PI_ERR_MAX               400.0f   /* 比例项误差限幅（RPM），避免大误差时输出猛打 */
 #define FAN_FF_MAX_DUTY              95.0f    /* 前馈最大占空比（%） */
 
 /* ===================== 停转检测 ===================== */

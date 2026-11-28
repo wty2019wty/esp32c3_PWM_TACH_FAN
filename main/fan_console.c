@@ -37,6 +37,7 @@ static void print_help(void)
     printf("\n");
     printf("风扇控制命令:\n");
     printf("  fan status                 查看当前状态\n");
+    printf("  fan json                   输出单行 JSON 状态(供 Web 端解析)\n");
     printf("  fan mode                   查看当前控制模式\n");
     printf("  fan mode off|manual|auto   切换控制模式\n");
     printf("  fan duty <0-100>           设置手动占空比(%%)\n");
@@ -141,6 +142,60 @@ static int cmd_fan(int argc, char **argv)
 
     if (strcmp(sub, "status") == 0) {
         print_status();
+        return 0;
+    }
+
+    if (strcmp(sub, "json") == 0) {
+        /* 单行 JSON，供 Web Serial 等外部程序解析 */
+        fan_status_t st;
+        fan_ctrl_get_status(&st);
+
+        char buf[1024];
+        int len = snprintf(buf, sizeof(buf),
+            "{\"mode\":\"%s\",\"state\":\"%s\",\"rpm\":%" PRIu32 ",\"target\":%" PRIu32
+            ",\"duty\":%.1f,\"manual\":%.1f,\"min_duty\":%.1f,\"pmin\":%" PRIu32
+            ",\"pmax\":%" PRIu32 ",\"points\":%u,\"cal\":%s,\"cal_done\":%u,"
+            "\"cal_total\":%u,\"restarts\":%" PRIu32 ",\"uptime\":%" PRIu32 ",\"plist\":[",
+            fan_mode_to_str(st.mode), fan_state_to_str(st.state),
+            st.rpm, st.target_rpm, st.duty, st.manual_duty, st.min_duty,
+            st.rpm_min, st.rpm_max, (unsigned)st.point_count,
+            st.calibrating ? "true" : "false",
+            (unsigned)st.cal_done, (unsigned)st.cal_total,
+            st.restart_count, st.run_time_s);
+
+        if (len < 0) {
+            len = 0;
+        }
+        if (len > (int)sizeof(buf)) {
+            len = (int)sizeof(buf);
+        }
+
+        int n = fan_ctrl_get_point_count();
+        for (int i = 0; i < n; i++) {
+            if (len >= (int)sizeof(buf) - 64) {
+                break;
+            }
+            fan_point_t p;
+            if (!fan_ctrl_get_point(i, &p)) {
+                continue;
+            }
+            int w = snprintf(buf + len, sizeof(buf) - (size_t)len,
+                             "%s{\"d\":%.1f,\"r\":%" PRIu32 "}",
+                             (i == 0) ? "" : ",", p.duty, p.rpm);
+            if (w < 0) {
+                break;
+            }
+            len += w;
+            if (len >= (int)sizeof(buf)) {
+                len = (int)sizeof(buf) - 1;
+                break;
+            }
+        }
+
+        if (len < (int)sizeof(buf) - 2) {
+            snprintf(buf + len, sizeof(buf) - (size_t)len, "]}");
+        }
+        printf("%s\n", buf);
         return 0;
     }
 

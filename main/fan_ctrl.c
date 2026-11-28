@@ -834,6 +834,14 @@ static float auto_pi(uint32_t rpm)
 
     float ff = pts_feedforward_duty(target);
 
+    /* 比例项误差限幅：风扇惯性大，误差大时输出不应猛打 */
+    float err_p = err;
+    if (err_p > FAN_PI_ERR_MAX) {
+        err_p = FAN_PI_ERR_MAX;
+    } else if (err_p < -FAN_PI_ERR_MAX) {
+        err_p = -FAN_PI_ERR_MAX;
+    }
+
     /* 积分项（带限幅） */
     s_integ += FAN_PI_KI * err * dt;
     if (s_integ > FAN_PI_INTEG_MAX) {
@@ -842,7 +850,7 @@ static float auto_pi(uint32_t rpm)
         s_integ = -FAN_PI_INTEG_MAX;
     }
 
-    float out = ff + FAN_PI_KP * err + s_integ;
+    float out = ff + FAN_PI_KP * err_p + s_integ;
 
     /* 输出限幅 + 抗积分饱和 */
     if (out > 100.0f) {

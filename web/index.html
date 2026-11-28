@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ESP32-C3 风扇控制台</title>
+<style>
+  :root {
+    --bg: #060c17;
+    --card: #101a2c;
+    --card-2: #15223a;
+    --border: #22314d;
+    --text: #e6edf8;
+    --muted: #8ea2c0;
+    --accent: #38bdf8;
+    --accent-2: #22d3ee;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --danger: #f87171;
+    --radius: 16px;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background:
+      radial-gradient(1100px 600px at 15% -10%, #12305a 0%, transparent 55%),
+      radial-gradient(900px 500px at 95% 0%, #0d3b4a 0%, transparent 50%),
+      var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    min-height: 100vh;
+  }
+
+  .banner {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    padding: 10px 18px;
+    font-size: 13px;
+    line-height: 1.5;
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(8px);
+  }
+  .banner.warn { background: rgba(251, 191, 36, .12); color: #fde68a; }
+  .banner.error { background: rgba(248, 113, 113, .12); color: #fecaca; }
+  .banner.hidden { display: none; }
+
+  header {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 26px 20px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .logo {
+    width: 48px; height: 48px;
+    display: grid; place-items: center;
+    font-size: 24px;
+    border-radius: 14px;
+    background: linear-gradient(140deg, #1d4ed8, #0891b2);
+    box-shadow: 0 12px 30px rgba(8, 145, 178, .28);
+  }
+  h1 { margin: 0; font-size: 20px; letter-spacing: .4px; }
+  .brand p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+
+  .conn { display: flex; align-items: center; gap: 10px; }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: #475569;
+    box-shadow: 0 0 0 4px rgba(71, 85, 105, .16);
+  }
+  .dot.on {
+    background: var(--ok);
+    box-shadow: 0 0 0 4px rgba(52, 211, 153, .16), 0 0 14px rgba(52, 211, 153, .7);
+  }
+  #connText { font-size: 13px; color: var(--muted); }
+
+  main {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 6px 20px 40px;
+    display: grid;
+    gap: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+  }
+
+  .card {
+    background: linear-gradient(160deg, rgba(21, 34, 58, .9), rgba(16, 26, 44, .92));
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    box-shadow: 0 18px 40px rgba(2, 8, 20, .35);
+  }
+
+  .card h2 {
+    margin: 0 0 14px;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .status-card {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: minmax(220px, 1fr) 2fr;
+    gap: 24px;
+    align-items: center;
+    background:
+      linear-gradient(135deg, rgba(24, 44, 78, .95), rgba(13, 23, 40, .95));
+  }
+
+  .rpm-big {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    font-variant-numeric: tabular-nums;
+  }
+  .rpm-big .value {
+    font-size: clamp(46px, 8vw, 72px);
+    font-weight: 700;
+    line-height: 1;
+    background: linear-gradient(120deg, #7dd3fc, #22d3ee 60%, #34d399);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .rpm-big small { font-size: 14px; color: var(--muted); letter-spacing: 2px; }
+
+  .meta {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    gap: 14px 18px;
+  }
+  .meta div { display: flex; flex-direction: column; gap: 3px; }
+  .meta label { font-size: 11px; color: var(--muted); letter-spacing: .6px; }
+  .meta span { font-size: 15px; font-variant-numeric: tabular-nums; }
+
+  .segmented {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    padding: 5px;
+    background: rgba(6, 12, 23, .6);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  .segmented button {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    padding: 10px 8px;
+    border-radius: 9px;
+    font-size: 13px;
+    transition: .18s;
+  }
+  .segmented button:hover:not(:disabled) { color: var(--text); background: rgba(255, 255, 255, .04); }
+  .segmented button.active {
+    color: #04121f;
+    background: linear-gradient(120deg, var(--accent), var(--accent-2));
+    font-weight: 700;
+    box-shadow: 0 6px 18px rgba(56, 189, 248, .25);
+  }
+
+  button {
+    font-family: inherit;
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--card-2);
+    color: var(--text);
+    padding: 10px 16px;
+    border-radius: 10px;
+    font-size: 13px;
+    transition: .18s;
+  }
+  button:hover:not(:disabled) { border-color: #2f4a72; background: #1b2a46; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  button.primary {
+    background: linear-gradient(120deg, #2563eb, #0891b2);
+    border-color: transparent;
+    font-weight: 600;
+  }
+  button.primary:hover:not(:disabled) { filter: brightness(1.12); }
+  button.danger { color: #fecaca; border-color: rgba(248, 113, 113, .35); background: rgba(248, 113, 113, .1); }
+  button.danger:hover:not(:disabled) { background: rgba(248, 113, 113, .2); }
+  button.mini { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .row + .row { margin-top: 12px; }
+
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+    height: 26px;
+  }
+
+  input[type="number"] {
+    width: 100%;
+    min-width: 0;
+    flex: 1;
+    background: rgba(6, 12, 23, .65);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 9px;
+    padding: 10px 12px;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+    outline: none;
+  }
+  input[type="number"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(56, 189, 248, .15); }
+
+  .duty-value {
+    min-width: 62px;
+    text-align: right;
+    font-size: 18px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent-2);
+  }
+
+  .progress {
+    margin-top: 14px;
+    height: 8px;
+    border-radius: 99px;
+    background: rgba(6, 12, 23, .7);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .progress > div {
+    height: 100%;
+    width: 0%;
+    border-radius: 99px;
+    background: linear-gradient(90deg, var(--accent), var(--ok));
+    transition: width .35s ease;
+  }
+  .cal-text { margin-top: 9px; font-size: 12px; color: var(--muted); }
+  .cal-text.active { color: var(--warn); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 8px; text-align: left; border-bottom: 1px solid rgba(34, 49, 77, .7); }
+  th { font-size: 11px; letter-spacing: .8px; color: var(--muted); font-weight: 600; }
+  td { font-variant-numeric: tabular-nums; }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: rgba(255, 255, 255, .025); }
+
+  .log-card { grid-column: 1 / -1; }
+  .log {
+    height: 220px;
+    overflow: auto;
+    background: rgba(4, 9, 18, .8);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.55;
+    color: #9fb3d1;
+  }
+  .log div { white-space: pre-wrap; word-break: break-word; }
+  .log .err { color: #fca5a5; }
+
+  @media (max-width: 720px) {
+    .status-card { grid-template-columns: 1fr; }
+    header { padding-top: 18px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="banner" class="banner hidden"></div>
+
+<header>
+  <div class="brand">
+    <div class="logo">🌀</div>
+    <div>
+      <h1>ESP32-C3 风扇控制台</h1>
+      <p>Web Serial · GPIO1 PWM · GPIO2 TACH</p>
+    </div>
+  </div>
+  <div class="conn">
+    <span id="connDot" class="dot"></span>
+    <span id="connText">未连接</span>
+    <button id="btnConnect" class="primary">连接设备</button>
+  </div>
+</header>
+
+<main>
+  <section class="card status-card">
+    <div class="rpm-big">
+      <span id="rpm" class="value">--</span>
+      <small>RPM</small>
+    </div>
+    <div class="meta">
+      <div><label>模式</label><span id="mode">--</span></div>
+      <div><label>状态</label><span id="state">--</span></div>
+      <div><label>目标转速</label><span id="target">--</span></div>
+      <div><label>当前占空比</label><span id="duty">--</span></div>
+      <div><label>点表范围</label><span id="prange">--</span></div>
+      <div><label>运行时长</label><span id="uptime">--</span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>控制模式</h2>
+    <div class="segmented">
+      <button data-mode="off" data-need-conn>off</button>
+      <button data-mode="manual" data-need-conn>manual</button>
+      <button data-mode="auto" data-need-conn>auto</button>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button id="applyDuty" data-need-conn>应用手动占空比</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>手动占空比</h2>
+    <input type="range" id="dutySlider" min="0" max="100" step="1" value="60" data-need-conn />
+    <div class="row" style="justify-content: space-between">
+      <span class="duty-value" id="dutyValue">60%</span>
+      <span style="font-size:12px;color:var(--muted)">拖动后自动应用</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>闭环目标转速</h2>
+    <div class="row">
+      <input type="number" id="targetInput" min="0" max="20000" step="50" value="2000" data-need-conn />
+      <button id="applyTarget" data-need-conn>应用</button>
+    </div>
+    <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+      目标会被限制在点表范围内。应用后自动切换到 auto 模式。
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>自动校准</h2>
+    <div class="row">
+      <input type="number" id="calSamples" min="2" max="10" step="1" value="5" style="flex:0 0 90px" data-need-conn />
+      <button id="startCal" data-need-conn>开始校准</button>
+    </div>
+    <div class="progress"><div id="calBar"></div></div>
+    <div class="cal-text" id="calText">未校准</div>
+    <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+      全速起转 2 秒 → 20% 稳定 10 秒 → 其余点各稳定 5 秒后采样。
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>校准点表</h2>
+    <table id="pointTable">
+      <thead>
+        <tr><th style="width:46px">ID</th><th>占空比</th><th>转速</th><th style="width:64px"></th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+    <div class="row" style="margin-top:14px">
+      <input type="number" id="newDuty" min="0" max="100" placeholder="占空比 %" style="flex:1 1 100px" data-need-conn />
+      <input type="number" id="newRpm" min="0" placeholder="转速 RPM" style="flex:1 1 100px" data-need-conn />
+      <button id="addPoint" data-need-conn>添加</button>
+    </div>
+    <div class="row">
+      <button id="resetPoints" class="danger" data-need-conn>恢复默认点表</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>配置</h2>
+    <div class="row">
+      <button id="saveCfg" class="primary" data-need-conn>保存配置</button>
+      <button id="resetAll" class="danger" data-need-conn>恢复出厂设置</button>
+    </div>
+    <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+      点表修改会立即保存；模式、占空比、目标转速需要点击“保存配置”。
+    </p>
+  </section>
+
+  <section class="card log-card">
+    <h2>串口输出</h2>
+    <div class="log" id="log"></div>
+  </section>
+</main>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const els = {
+    banner: $('banner'),
+    connDot: $('connDot'),
+    connText: $('connText'),
+    btnConnect: $('btnConnect'),
+    rpm: $('rpm'),
+    mode: $('mode'),
+    state: $('state'),
+    target: $('target'),
+    duty: $('duty'),
+    prange: $('prange'),
+    uptime: $('uptime'),
+    dutySlider: $('dutySlider'),
+    dutyValue: $('dutyValue'),
+    targetInput: $('targetInput'),
+    calSamples: $('calSamples'),
+    startCal: $('startCal'),
+    calBar: $('calBar'),
+    calText: $('calText'),
+    newDuty: $('newDuty'),
+    newRpm: $('newRpm'),
+    addPoint: $('addPoint'),
+    resetPoints: $('resetPoints'),
+    saveCfg: $('saveCfg'),
+    resetAll: $('resetAll'),
+    log: $('log'),
+    applyDuty: $('applyDuty'),
+    applyTarget: $('applyTarget'),
+  };
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  const MODE_TEXT = { off: 'off · 关闭', manual: 'manual · 手动', auto: 'auto · 闭环' };
+  const STATE_TEXT = { idle: '空闲', spinup: '起转中', running: '运行', stall: '停转保护', calibrating: '校准中' };
+  const ANSI_RE = /\x1b\[[0-9;?]*[ -\/]*[@-~]/g;
+
+  let port = null;
+  let reader = null;
+  let writer = null;
+  let pollTimer = null;
+  let writeChain = Promise.resolve();
+  let rxBuffer = '';
+  let connected = false;
+  let teardownDone = false;
+  let lastPointsKey = '';
+
+  /* ---------------- 基础工具 ---------------- */
+
+  function setBanner(msg, type) {
+    if (!msg) {
+      els.banner.classList.add('hidden');
+      return;
+    }
+    els.banner.textContent = msg;
+    els.banner.className = 'banner ' + (type || 'warn');
+  }
+
+  function log(text, isError) {
+    const el = els.log;
+    const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+    const line = document.createElement('div');
+    line.textContent = text;
+    if (isError) line.className = 'err';
+    el.appendChild(line);
+    while (el.childElementCount > 300) el.removeChild(el.firstChild);
+    if (atBottom) el.scrollTop = el.scrollHeight;
+  }
+
+  function stripAnsi(s) {
+    return s.replace(ANSI_RE, '');
+  }
+
+  function setConnected(v) {
+    connected = v;
+    els.connDot.classList.toggle('on', v);
+    els.connText.textContent = v ? '已连接' : '未连接';
+    els.btnConnect.textContent = v ? '断开连接' : '连接设备';
+    els.btnConnect.classList.toggle('danger', v);
+    document.querySelectorAll('[data-need-conn]').forEach((el) => {
+      el.disabled = !v;
+    });
+    if (!v) {
+      els.rpm.textContent = '--';
+      els.mode.textContent = '--';
+      els.state.textContent = '--';
+      els.target.textContent = '--';
+      els.duty.textContent = '--';
+      els.prange.textContent = '--';
+      els.uptime.textContent = '--';
+      els.calBar.style.width = '0%';
+      els.calText.textContent = '未连接';
+      els.calText.className = 'cal-text';
+      document.querySelector('#pointTable tbody').innerHTML = '';
+      lastPointsKey = '';
+    }
+  }
+
+  /* ---------------- 串口收发 ---------------- */
+
+  async function connect() {
+    if (!('serial' in navigator)) {
+      setBanner('当前环境不支持 Web Serial。请使用 Chrome / Edge 桌面版，并通过 http://localhost 访问本页。', 'error');
+      return;
+    }
+
+    try {
+      teardownDone = false;
+      port = await navigator.serial.requestPort();
+      await port.open({ baudRate: 115200 });
+      writer = port.writable.getWriter();
+      reader = port.readable.getReader();
+      setConnected(true);
+      setBanner('');
+      log('[已连接] 波特率 115200');
+      startReadLoop();
+      send('fan json');
+      pollTimer = setInterval(() => send('fan json'), 1000);
+    } catch (e) {
+      if (e && e.name === 'NotFoundError') {
+        log('[取消] 未选择串口设备');
+      } else {
+        setBanner('连接失败：' + (e && e.message ? e.message : e), 'error');
+        log('[连接失败] ' + (e && e.message ? e.message : e), true);
+      }
+      await teardown();
+    }
+  }
+
+  function startReadLoop() {
+    if (!reader) return;
+    (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) handleData(decoder.decode(value, { stream: true }));
+        }
+      } catch (e) {
+        if (connected) log('[读取中断] ' + e.message, true);
+      } finally {
+        if (connected) {
+          await teardown();
+          setBanner('设备已断开，请重新连接。', 'warn');
+        }
+      }
+    })();
+  }
+
+  async function teardown() {
+    if (teardownDone) return;
+    teardownDone = true;
+    clearInterval(pollTimer);
+    pollTimer = null;
+
+    const r = reader;
+    const w = writer;
+    const p = port;
+    reader = null;
+    writer = null;
+    port = null;
+
+    try { if (r) { await r.cancel(); r.releaseLock(); } } catch (e) { /* ignore */ }
+    try { if (w) w.releaseLock(); } catch (e) { /* ignore */ }
+    try { if (p) await p.close(); } catch (e) { /* ignore */ }
+
+    setConnected(false);
+    log('[已断开]');
+  }
+
+  function send(cmd) {
+    if (!writer) return Promise.resolve();
+    const payload = encoder.encode(cmd + '\n');
+    writeChain = writeChain
+      .then(() => writer.write(payload))
+      .catch((e) => {
+        log('[发送失败] ' + (e && e.message ? e.message : e), true);
+      });
+    return writeChain;
+  }
+
+  function refreshSoon() {
+    setTimeout(() => send('fan json'), 180);
+  }
+
+  /* ---------------- 数据解析 ---------------- */
+
+  function handleData(text) {
+    rxBuffer += text;
+    let idx;
+    while ((idx = rxBuffer.indexOf('\n')) !== -1) {
+      let line = rxBuffer.slice(0, idx);
+      rxBuffer = rxBuffer.slice(idx + 1);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      handleLine(line);
+    }
+    if (rxBuffer.length > 16384) {
+      rxBuffer = rxBuffer.slice(-8192);
+    }
+  }
+
+  function handleLine(raw) {
+    const line = stripAnsi(raw).trimEnd();
+    let trimmed = line.trim();
+    if (!trimmed) return;
+
+    // prompt 与后续输出可能拼在同一行，优先提取其中的 JSON
+    if (trimmed.startsWith('fan>')) {
+      const brace = trimmed.indexOf('{');
+      if (brace >= 0) {
+        trimmed = trimmed.slice(brace).trim();
+      } else {
+        return;
+      }
+    }
+
+    if (trimmed.startsWith('{')) {
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj && typeof obj.mode === 'string') {
+          applyStatus(obj);
+          return;
+        }
+      } catch (e) {
+        /* 不是合法的状态 JSON，继续按普通输出处理 */
+      }
+    }
+
+    if (/^fan (json|status|point list)$/.test(trimmed)) return;
+
+    log(trimmed);
+  }
+
+  function applyStatus(s) {
+    els.rpm.textContent = s.rpm;
+    els.mode.textContent = MODE_TEXT[s.mode] || s.mode;
+    els.state.textContent = STATE_TEXT[s.state] || s.state;
+    els.target.textContent = s.target + ' RPM';
+    els.duty.textContent = Number(s.duty).toFixed(1) + ' %';
+    els.prange.textContent = `${s.pmin} ~ ${s.pmax} RPM (${s.points} 点)`;
+    els.uptime.textContent = s.uptime + ' s';
+
+    document.querySelectorAll('[data-mode]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.mode === s.mode);
+    });
+
+    if (document.activeElement !== els.dutySlider) {
+      const v = Math.round(Number(s.manual));
+      els.dutySlider.value = v;
+      els.dutyValue.textContent = v + '%';
+    }
+
+    if (document.activeElement !== els.targetInput) {
+      els.targetInput.value = s.target;
+    }
+
+    if (s.cal) {
+      const pct = s.cal_total ? Math.round((s.cal_done / s.cal_total) * 100) : 0;
+      els.calBar.style.width = pct + '%';
+      els.calText.textContent = `校准中 ${s.cal_done}/${s.cal_total}（保持风扇供电，约 37 秒）`;
+      els.calText.className = 'cal-text active';
+      els.startCal.disabled = true;
+    } else {
+      els.calBar.style.width = '0%';
+      els.calText.textContent = `就绪，点表共 ${s.points} 个点`;
+      els.calText.className = 'cal-text';
+      els.startCal.disabled = !connected;
+    }
+
+    const key = JSON.stringify(s.plist || []);
+    if (key !== lastPointsKey) {
+      lastPointsKey = key;
+      renderPoints(s.plist || []);
+    }
+  }
+
+  function renderPoints(list) {
+    const tbody = document.querySelector('#pointTable tbody');
+    tbody.innerHTML = '';
+
+    if (!list.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 4;
+      td.textContent = '点表为空';
+      td.style.color = 'var(--muted)';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    list.forEach((p, i) => {
+      const tr = document.createElement('tr');
+
+      const tdId = document.createElement('td');
+      tdId.textContent = i;
+
+      const tdDuty = document.createElement('td');
+      tdDuty.textContent = Number(p.d).toFixed(1) + '%';
+
+      const tdRpm = document.createElement('td');
+      tdRpm.textContent = p.r;
+
+      const tdAct = document.createElement('td');
+      const btn = document.createElement('button');
+      btn.className = 'mini danger';
+      btn.textContent = '删除';
+      btn.disabled = !connected;
+      btn.addEventListener('click', () => {
+        send('fan point del ' + i);
+        refreshSoon();
+      });
+      tdAct.appendChild(btn);
+
+      tr.append(tdId, tdDuty, tdRpm, tdAct);
+      tbody.appendChild(tr);
+    });
+  }
+
+  /* ---------------- 事件绑定 ---------------- */
+
+  els.btnConnect.addEventListener('click', () => {
+    if (connected) teardown();
+    else connect();
+  });
+
+  document.querySelectorAll('[data-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      send('fan mode ' + btn.dataset.mode);
+      refreshSoon();
+    });
+  });
+
+  els.dutySlider.addEventListener('input', () => {
+    els.dutyValue.textContent = els.dutySlider.value + '%';
+  });
+  els.dutySlider.addEventListener('change', () => {
+    send('fan duty ' + els.dutySlider.value);
+    refreshSoon();
+  });
+
+  els.applyDuty.addEventListener('click', () => {
+    send('fan duty ' + els.dutySlider.value);
+    refreshSoon();
+  });
+
+  els.applyTarget.addEventListener('click', () => {
+    const v = Math.max(0, Number(els.targetInput.value) || 0);
+    send('fan rpm ' + v);
+    refreshSoon();
+  });
+
+  els.startCal.addEventListener('click', () => {
+    let n = Math.round(Number(els.calSamples.value) || 5);
+    n = Math.min(10, Math.max(2, n));
+    els.calSamples.value = n;
+    send('fan cal ' + n);
+    refreshSoon();
+  });
+
+  els.addPoint.addEventListener('click', () => {
+    const d = Number(els.newDuty.value);
+    const r = Number(els.newRpm.value);
+    if (!Number.isFinite(d) || d < 0 || d > 100 || !Number.isFinite(r) || r <= 0) {
+      setBanner('添加点需要合法参数：占空比 0~100，转速 > 0。', 'warn');
+      return;
+    }
+    send(`fan point add ${d} ${Math.round(r)}`);
+    els.newDuty.value = '';
+    els.newRpm.value = '';
+    refreshSoon();
+  });
+
+  els.resetPoints.addEventListener('click', () => {
+    if (confirm('确定恢复默认点表？当前校准数据会被覆盖。')) {
+      send('fan point reset');
+      refreshSoon();
+    }
+  });
+
+  els.saveCfg.addEventListener('click', () => {
+    send('fan save');
+    refreshSoon();
+  });
+
+  els.resetAll.addEventListener('click', () => {
+    if (confirm('确定恢复出厂设置？模式、占空比、目标转速和点表都会重置。')) {
+      send('fan reset');
+      refreshSoon();
+    }
+  });
+
+  /* ---------------- 环境检查 ---------------- */
+
+  if (!('serial' in navigator)) {
+    setBanner('当前浏览器不支持 Web Serial。请使用 Chrome / Edge 桌面版。', 'error');
+    els.btnConnect.disabled = true;
+  } else if (location.protocol === 'file:') {
+    setBanner('检测到 file:// 打开方式，Web Serial 需要安全上下文。请在本工程目录运行 python -m http.server 8000，再访问 http://localhost:8000/web/。', 'error');
+    els.btnConnect.disabled = true;
+  }
+
+  setConnected(false);
+  log('等待连接 ESP32-C3 风扇控制器…');
+})();
+</script>
+</body>
+</html>
