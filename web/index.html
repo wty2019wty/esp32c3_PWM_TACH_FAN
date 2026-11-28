@@ -317,9 +317,6 @@
       <button data-mode="manual" data-need-conn>manual</button>
       <button data-mode="auto" data-need-conn>auto</button>
     </div>
-    <div class="row" style="margin-top:12px">
-      <button id="applyDuty" data-need-conn>应用手动占空比</button>
-    </div>
   </section>
 
   <section class="card">
@@ -387,7 +384,7 @@
   <section class="card log-card">
     <h2>串口输出</h2>
     <p style="font-size:12px;color:var(--muted);margin:0 0 10px">
-      桌面 Chrome / Edge 用「串口连接」；安卓 Chrome 用 USB-C OTG 把开发板的原生 USB 口接到手机后点「USB 连接」（页面需通过 HTTPS 或 localhost 打开）。
+      桌面 Chrome / Edge 用「WebSerial」；安卓 Chrome 用 USB-C OTG 把开发板的原生 USB 口接到手机后点「WebUSB」（页面需通过 HTTPS 或 localhost 打开）。
     </p>
     <div class="log" id="log"></div>
   </section>
@@ -425,7 +422,6 @@
     saveCfg: $('saveCfg'),
     resetAll: $('resetAll'),
     log: $('log'),
-    applyDuty: $('applyDuty'),
     applyTarget: $('applyTarget'),
   };
 
@@ -509,8 +505,8 @@
 
   function primaryLabel() {
     const kind = primaryTransport();
-    if (kind === 'usb') return 'USB 连接';
-    if (kind === 'serial') return '串口连接';
+    if (kind === 'usb') return 'WebUSB';
+    if (kind === 'serial') return 'WebSerial';
     return '连接设备';
   }
 
@@ -554,7 +550,7 @@
     const msg = messageOf(e);
     let hint = '';
     if (label === 'USB' && /claim|access|denied|not permitted|unable/i.test(msg)) {
-      hint = '。桌面系统可能已用串口驱动占用该设备，请改用串口连接；安卓请关闭其他占用该 USB 的应用';
+      hint = '。桌面系统可能已用串口驱动占用该设备，请改用 WebSerial；安卓请关闭其他占用该 USB 的应用';
     }
     setBanner('连接失败：' + msg + hint, 'error');
     log('[连接失败] ' + msg, true);
@@ -1023,11 +1019,6 @@
     els.dutyValue.textContent = els.dutySlider.value + '%';
   });
   els.dutySlider.addEventListener('change', () => {
-    send('fan duty ' + els.dutySlider.value);
-    refreshSoon();
-  });
-
-  els.applyDuty.addEventListener('click', () => {
     send('fan duty ' + els.dutySlider.value);
     refreshSoon();
   });
