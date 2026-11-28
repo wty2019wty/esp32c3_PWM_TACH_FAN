@@ -933,7 +933,7 @@
       // 与 fan_cfg.h 默认时序一致：首点 24 秒，之后每点约 13 秒
       const estSec = s.cal_total ? 24 + (s.cal_total - 1) * 13 : 0;
       els.calBar.style.width = pct + '%';
-      els.calText.textContent = `校准中 ${s.cal_done}/${s.cal_total}（保持风扇供电，预计约 ${estSec} 秒）`;
+      els.calText.textContent = `校准中 ${s.cal_done}/${s.cal_total}（保持风扇供电，总时长约 ${estSec} 秒）`;
       els.calText.className = 'cal-text active';
       els.startCal.disabled = true;
     } else {
