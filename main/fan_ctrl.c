@@ -74,6 +74,7 @@ static cal_state_t  s_cal_state = CAL_NONE;
 static int          s_cal_total = 0;
 static int          s_cal_index = 0;
 static int          s_cal_ticks = 0;
+static int          s_cal_settle_need = 0;
 static int          s_cal_sample_cnt = 0;
 static uint32_t     s_cal_sum = 0;
 static float        s_cal_duty = 0.0f;
@@ -640,10 +641,17 @@ static void cal_set_point(int index)
     s_st.cal_done = (uint8_t)index;
     fan_pwm_set_duty(duty);
 
+    /* 首个点从全速降下来，惯性大，给更长的稳定时间 */
+    s_cal_settle_need = (index == 0)
+                        ? FAN_CAL_FIRST_SETTLE_MS / FAN_CTRL_PERIOD_MS
+                        : FAN_CAL_SETTLE_MS / FAN_CTRL_PERIOD_MS;
+
     s_cal_state = CAL_SETTLE;
     s_cal_ticks = 0;
 
-    ESP_LOGI(TAG, "校准点 %d/%d: 占空比 %.1f%%", index + 1, s_cal_total, duty);
+    ESP_LOGI(TAG, "校准点 %d/%d: 占空比 %.1f%%, 稳定 %d ms",
+             index + 1, s_cal_total, duty,
+             s_cal_settle_need * FAN_CTRL_PERIOD_MS);
 }
 
 /**
@@ -703,7 +711,7 @@ static void cal_step(uint32_t rpm)
         break;
 
     case CAL_SETTLE:
-        if (++s_cal_ticks >= FAN_CAL_SETTLE_MS / FAN_CTRL_PERIOD_MS) {
+        if (++s_cal_ticks >= s_cal_settle_need) {
             s_cal_state = CAL_SAMPLE;
             s_cal_sample_cnt = 0;
             s_cal_sum = 0;
@@ -759,6 +767,7 @@ esp_err_t fan_ctrl_start_calibration(int samples)
     s_cal_total = samples;
     s_cal_index = 0;
     s_cal_ticks = 0;
+    s_cal_settle_need = 0;
     s_cal_sample_cnt = 0;
     s_cal_sum = 0;
     s_cal_state = CAL_SPINUP;
@@ -775,8 +784,10 @@ esp_err_t fan_ctrl_start_calibration(int samples)
 
     ESP_LOGI(TAG, "开始自动校准: %d 个采样点，预计 %d 秒",
              samples,
-             (FAN_CAL_SPINUP_MS + samples *
-              (FAN_CAL_SETTLE_MS + FAN_CAL_SAMPLES_PER_POINT * FAN_CTRL_PERIOD_MS)) / 1000);
+             (FAN_CAL_SPINUP_MS +
+              FAN_CAL_FIRST_SETTLE_MS +
+              (samples - 1) * FAN_CAL_SETTLE_MS +
+              samples * FAN_CAL_SAMPLES_PER_POINT * FAN_CTRL_PERIOD_MS) / 1000);
     return ESP_OK;
 }
 
