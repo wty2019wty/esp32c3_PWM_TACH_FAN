@@ -1,0 +1,59 @@
+/**
+ * @file fan_cfg.h
+ * @brief 四线风扇控制固件的集中配置项
+ */
+#pragma once
+
+/* ===================== 硬件引脚 ===================== */
+/** 风扇 PWM 控制信号（4 线风扇第 4 根线） */
+#define FAN_PWM_GPIO                 1
+/** 风扇 TACH 转速反馈信号（4 线风扇第 3 根线，开集电极输出） */
+#define FAN_TACH_GPIO                2
+
+/* ===================== PWM 输出 ===================== */
+/** PWM 频率：Intel 4 线风扇规范推荐 21kHz ~ 28kHz */
+#define FAN_PWM_FREQ_HZ              25000
+/** PWM 分辨率位数（10 位 -> 0..1023） */
+#define FAN_PWM_DUTY_BITS            10
+#define FAN_PWM_DUTY_MAX             ((1u << FAN_PWM_DUTY_BITS) - 1)
+
+/* ===================== TACH 测速 ===================== */
+/** 每转脉冲数，绝大多数 4 线风扇为 2 */
+#define FAN_TACH_PULSES_PER_REV      2
+/** 毛刺滤波宽度（纳秒），滤掉高频干扰 */
+#define FAN_TACH_GLITCH_NS           1000
+
+/* ===================== 控制循环 ===================== */
+/** 控制周期（毫秒） */
+#define FAN_CTRL_PERIOD_MS           250
+/** 测速滑动窗口内的采样槽数量（4 x 250ms = 1 秒窗口） */
+#define FAN_TACH_WINDOW_SLOTS        4
+
+/** 上电启动时全速运行时长（毫秒），确保风扇可靠起转 */
+#define FAN_SPINUP_MS                2000
+/** 检测到停转后重新起转的全速时长（毫秒） */
+#define FAN_RESTART_SPINUP_MS        1000
+/** 连续重启失败的最大次数，超过后进入保护停机 */
+#define FAN_RESTART_MAX              3
+
+/* ===================== 出厂默认参数 ===================== */
+#define FAN_DEFAULT_MODE_MANUAL      1        /* 1 = 手动占空比模式 */
+#define FAN_DEFAULT_DUTY_PCT         60.0f    /* 默认占空比 */
+#define FAN_DEFAULT_TARGET_RPM       1500     /* 闭环默认目标转速 */
+#define FAN_DEFAULT_MIN_RPM          500      /* 转速下限 */
+#define FAN_DEFAULT_MAX_RPM          3000     /* 转速上限 */
+#define FAN_DEFAULT_MIN_DUTY         20.0f    /* 维持运转的最低占空比 */
+
+/* ===================== 闭环 PI 参数 ===================== */
+#define FAN_PI_KP                    0.03f    /* 比例系数（%/RPM） */
+#define FAN_PI_KI                    0.02f    /* 积分系数（%/(RPM*s)） */
+#define FAN_PI_INTEG_MAX             40.0f    /* 积分限幅（%） */
+#define FAN_FF_MAX_DUTY              95.0f    /* 前馈最大占空比（%） */
+
+/* ===================== 停转检测 ===================== */
+/** 低于该转速视为停转（RPM） */
+#define FAN_STALL_RPM                100
+/** 输出占空比高于该值才做停转检测（%） */
+#define FAN_STALL_MIN_DUTY           15.0f
+/** 连续多少个控制周期无转速判定为停转（8 x 250ms = 2 秒） */
+#define FAN_STALL_TICKS              8
