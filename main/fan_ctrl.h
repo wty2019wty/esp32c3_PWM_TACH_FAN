@@ -147,8 +147,11 @@ void fan_ctrl_get_point_range(uint32_t *rpm_min, uint32_t *rpm_max);
 /**
  * @brief 启动自动校准（异步执行，立即返回）
  *
- * 校准过程：全速起转 2 秒，然后在 FAN_CAL_START_DUTY ~ 100% 之间
- * 均匀取 samples 个点，每个点稳定后采样求平均，完成后覆盖点表并保存。
+ * 校准过程：先全速起转（FAN_CAL_SPINUP_MS），然后在 FAN_CAL_START_DUTY ~ 100%
+ * 之间均匀取 samples 个点；每个点先开环稳定（首点 FAN_CAL_FIRST_SETTLE_MS，
+ * 其余 FAN_CAL_SETTLE_MS），再以实测转速为目标闭环稳定
+ * （FAN_CAL_CLOSED_SETTLE_MS），最后在闭环状态下采样求平均；
+ * 完成后覆盖点表并保存。
  *
  * @param samples 采样点数，会限制在 [FAN_CAL_MIN_SAMPLES, FAN_CAL_MAX_SAMPLES]
  * @return ESP_OK 已启动；ESP_ERR_INVALID_STATE 正在校准或未初始化

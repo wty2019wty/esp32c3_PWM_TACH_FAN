@@ -53,9 +53,9 @@
 #define FAN_CAL_DEFAULT_SAMPLES      5
 /** 校准前全速起转时长（毫秒） */
 #define FAN_CAL_SPINUP_MS            1000
-/** 第一个校准点（20%）的稳定时间（毫秒），从全速降速惯性大，给足时间 */
+/** 第一个校准点（20%）的开环稳定时间（毫秒），从全速降速惯性大，给足时间 */
 #define FAN_CAL_FIRST_SETTLE_MS      20000
-/** 其余校准点的稳定时间（毫秒） */
+/** 其余校准点的开环稳定时间（毫秒） */
 #define FAN_CAL_SETTLE_MS            10000
 /** 每个校准点连续采样的次数（每次间隔一个控制周期） */
 #define FAN_CAL_SAMPLES_PER_POINT    4

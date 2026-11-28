@@ -41,7 +41,7 @@ void app_main(void)
     ESP_ERROR_CHECK(fan_tach_init());
     ESP_ERROR_CHECK(fan_ctrl_init());
 
-    /* 启动控制任务（内部先执行 2 秒全速起转） */
+    /* 启动控制任务（内部先按 FAN_SPINUP_MS 执行全速起转） */
     fan_ctrl_start();
 
     /* 串口控制台失败不影响风扇按默认配置运行 */
