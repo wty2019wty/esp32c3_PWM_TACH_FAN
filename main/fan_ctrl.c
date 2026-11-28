@@ -24,6 +24,7 @@
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "nvs.h"
 
 static const char *TAG = "fan_ctrl";
@@ -1242,14 +1243,67 @@ static void log_status(void)
              fan_tach_get_last_pulses());
 }
 
+/**
+ * @brief 根据复位原因决定启动起转时长（毫秒）
+ *
+ * 冷启动需要完整起转；USB/JTAG/软件复位通常是串口断开或调试操作引起，
+ * 风扇仍带惯性，用短起转即可，避免明显的转速冲高。
+ */
+static int startup_spinup_ms(void)
+{
+    esp_reset_reason_t reason = esp_reset_reason();
+    int ms;
+    const char *desc;
+
+    switch (reason) {
+    case ESP_RST_POWERON:
+        desc = "power-on";
+        ms = FAN_SPINUP_MS;
+        break;
+    case ESP_RST_EXT:
+        desc = "external pin";
+        ms = FAN_SPINUP_MS;
+        break;
+    case ESP_RST_BROWNOUT:
+        desc = "brownout";
+        ms = FAN_SPINUP_MS;
+        break;
+    case ESP_RST_UNKNOWN:
+        desc = "unknown";
+        ms = FAN_SPINUP_MS;
+        break;
+    case ESP_RST_USB:
+        desc = "usb (串口断开?)";
+        ms = FAN_SOFT_SPINUP_MS;
+        break;
+    case ESP_RST_JTAG:
+        desc = "jtag";
+        ms = FAN_SOFT_SPINUP_MS;
+        break;
+    case ESP_RST_SW:
+        desc = "software";
+        ms = FAN_SOFT_SPINUP_MS;
+        break;
+    default:
+        desc = "watchdog/panic";
+        ms = FAN_SOFT_SPINUP_MS;
+        break;
+    }
+
+    ESP_LOGI(TAG, "复位原因: %s(%d)，启动起转 %d ms", desc, (int)reason, ms);
+    return ms;
+}
+
 static void fan_ctrl_task(void *arg)
 {
     (void)arg;
     s_boot_us = esp_timer_get_time();
 
-    /* 读取当前配置的模式：off 模式不应在上电时先全速吹 2 秒 */
+    int spinup_ms = startup_spinup_ms();
+
+    /* 读取当前配置的模式：off 模式不应在上电时先全速起转 */
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool do_spinup = (s_st.mode != FAN_MODE_OFF);
+    bool do_spinup = (s_st.mode != FAN_MODE_OFF) && (spinup_ms > 0);
     if (do_spinup) {
         s_st.duty = 100.0f;
         s_st.state = FAN_STATE_SPINUP;
@@ -1260,12 +1314,11 @@ static void fan_ctrl_task(void *arg)
     xSemaphoreGive(s_lock);
 
     if (do_spinup) {
-        /* 上电先全速运行一段时间，保证风扇从静止可靠起转 */
-        ESP_LOGI(TAG, "上电起转: 全速输出 %d ms", FAN_SPINUP_MS);
+        ESP_LOGI(TAG, "启动起转: 全速输出 %d ms", spinup_ms);
         fan_pwm_set_duty(100.0f);
-        vTaskDelay(pdMS_TO_TICKS(FAN_SPINUP_MS));
+        vTaskDelay(pdMS_TO_TICKS(spinup_ms));
     } else {
-        ESP_LOGI(TAG, "上电模式为 off，跳过起转");
+        ESP_LOGI(TAG, "跳过启动起转");
         fan_pwm_set_duty(0.0f);
     }
 

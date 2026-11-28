@@ -37,6 +37,14 @@
 #define FAN_SPINUP_MS                2000
 /** 检测到停转后重新起转的全速时长（毫秒） */
 #define FAN_RESTART_SPINUP_MS        1000
+/**
+ * 软复位（USB/JTAG/软件复位）后的起转时长（毫秒）。
+ *
+ * 关闭串口监视器或断开 USB 可能触发 ESP32-C3 复位，若仍按 FAN_SPINUP_MS
+ * 全速起转，会看到明显的转速冲高。这里用较短的全速脉冲保证起转可靠，
+ * 同时避免明显扰动；设为 0 可完全跳过起转。
+ */
+#define FAN_SOFT_SPINUP_MS           500
 /** 连续重启失败的最大次数，超过后进入保护停机 */
 #define FAN_RESTART_MAX              3
 
