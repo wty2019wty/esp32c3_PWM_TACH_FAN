@@ -49,8 +49,9 @@ static const fan_point_t s_default_points[] = {
 typedef enum {
     CAL_NONE = 0,
     CAL_SPINUP,   /* 全速起转 */
-    CAL_SETTLE,   /* 等待转速稳定 */
-    CAL_SAMPLE,   /* 连续采样求平均 */
+    CAL_OPEN,     /* 开环建立工作点 */
+    CAL_CLOSED,   /* 闭环稳定到开环测得的转速 */
+    CAL_SAMPLE,   /* 闭环状态下采样求平均 */
 } cal_state_t;
 
 static fan_status_t      s_st;
@@ -77,6 +78,10 @@ static int          s_cal_ticks = 0;
 static int          s_cal_settle_need = 0;
 static int          s_cal_sample_cnt = 0;
 static uint32_t     s_cal_sum = 0;
+static float        s_cal_duty_sum = 0.0f;
+static uint32_t     s_cal_target = 0;      /* 校准闭环目标转速 */
+static float        s_cal_duty_base = 0.0f; /* 该点开环基准占空比 */
+static float        s_cal_integ = 0.0f;     /* 校准闭环积分 */
 static float        s_cal_duty = 0.0f;
 static fan_mode_t   s_cal_prev_mode = FAN_MODE_MANUAL;
 static fan_point_t  s_cal_result[FAN_CAL_MAX_SAMPLES];
@@ -637,21 +642,56 @@ static void cal_set_point(int index)
     }
 
     s_cal_duty = duty;
+    s_cal_duty_base = duty;
+    s_cal_integ = 0.0f;
     s_st.duty = duty;
     s_st.cal_done = (uint8_t)index;
     fan_pwm_set_duty(duty);
 
-    /* 首个点从全速降下来，惯性大，给更长的稳定时间 */
+    /* 首个点从全速降下来，惯性大，给更长的开环稳定时间 */
     s_cal_settle_need = (index == 0)
                         ? FAN_CAL_FIRST_SETTLE_MS / FAN_CTRL_PERIOD_MS
                         : FAN_CAL_SETTLE_MS / FAN_CTRL_PERIOD_MS;
 
-    s_cal_state = CAL_SETTLE;
+    s_cal_state = CAL_OPEN;
     s_cal_ticks = 0;
 
-    ESP_LOGI(TAG, "校准点 %d/%d: 占空比 %.1f%%, 稳定 %d ms",
+    ESP_LOGI(TAG, "校准点 %d/%d: 开环 %.1f%%, 稳定 %d ms",
              index + 1, s_cal_total, duty,
              s_cal_settle_need * FAN_CTRL_PERIOD_MS);
+}
+
+/**
+ * @brief 校准专用的闭环 PI
+ *
+ * 围绕该点的开环占空比做小幅修正，把转速稳定在开环测得的转速上。
+ * 与正常闭环不同，这里不加前馈、目标也不做点表钳位，避免旧点表干扰。
+ */
+static float cal_pi(uint32_t rpm, float dt)
+{
+    float err = (float)s_cal_target - (float)rpm;
+
+    float err_p = err;
+    if (err_p > FAN_CAL_PI_ERR_MAX) {
+        err_p = FAN_CAL_PI_ERR_MAX;
+    } else if (err_p < -FAN_CAL_PI_ERR_MAX) {
+        err_p = -FAN_CAL_PI_ERR_MAX;
+    }
+
+    s_cal_integ += FAN_CAL_PI_KI * err * dt;
+    if (s_cal_integ > FAN_CAL_PI_INTEG_MAX) {
+        s_cal_integ = FAN_CAL_PI_INTEG_MAX;
+    } else if (s_cal_integ < -FAN_CAL_PI_INTEG_MAX) {
+        s_cal_integ = -FAN_CAL_PI_INTEG_MAX;
+    }
+
+    float out = s_cal_duty_base + FAN_CAL_PI_KP * err_p + s_cal_integ;
+    if (out > 100.0f) {
+        out = 100.0f;
+    } else if (out < s_st.min_duty) {
+        out = s_st.min_duty;
+    }
+    return out;
 }
 
 /**
@@ -693,9 +733,17 @@ static void cal_finish(void)
 
 /**
  * @brief 校准状态机推进（调用前需持有 s_lock）
+ *
+ * 每个点分三个阶段：
+ *   CAL_OPEN   开环设定占空比，等待转速稳定到工作点；
+ *   CAL_CLOSED 以该点实测转速为目标启用闭环，稳住转速；
+ *   CAL_SAMPLE 在闭环状态下连续采样，记录平均占空比与平均转速。
  */
 static void cal_step(uint32_t rpm)
 {
+    const float dt = (float)FAN_CTRL_PERIOD_MS / 1000.0f;
+    float out;
+
     s_st.state = FAN_STATE_CALIBRATING;
 
     switch (s_cal_state) {
@@ -710,24 +758,60 @@ static void cal_step(uint32_t rpm)
         }
         break;
 
-    case CAL_SETTLE:
+    case CAL_OPEN:
         if (++s_cal_ticks >= s_cal_settle_need) {
+            /* 开环稳定结束：以当前实测转速作为闭环目标 */
+            s_cal_target = rpm;
+            s_cal_integ = 0.0f;
+            s_cal_ticks = 0;
+
+            if (s_cal_target < FAN_STALL_RPM) {
+                /* 该点转速过低，无法闭环，直接进入采样 */
+                ESP_LOGW(TAG, "校准点 %d/%d: 开环转速过低(%" PRIu32 ")，跳过闭环",
+                         s_cal_index + 1, s_cal_total, s_cal_target);
+                s_cal_state = CAL_SAMPLE;
+                s_cal_sample_cnt = 0;
+                s_cal_sum = 0;
+                s_cal_duty_sum = 0.0f;
+            } else {
+                ESP_LOGI(TAG, "校准点 %d/%d: 闭环稳定到 %" PRIu32 " rpm",
+                         s_cal_index + 1, s_cal_total, s_cal_target);
+                s_cal_state = CAL_CLOSED;
+            }
+        }
+        break;
+
+    case CAL_CLOSED:
+        out = cal_pi(rpm, dt);
+        s_st.duty = out;
+        fan_pwm_set_duty(out);
+        if (++s_cal_ticks >= FAN_CAL_CLOSED_SETTLE_MS / FAN_CTRL_PERIOD_MS) {
+            s_cal_ticks = 0;
             s_cal_state = CAL_SAMPLE;
             s_cal_sample_cnt = 0;
             s_cal_sum = 0;
+            s_cal_duty_sum = 0.0f;
         }
         break;
 
     case CAL_SAMPLE:
+        out = cal_pi(rpm, dt);
+        s_st.duty = out;
+        fan_pwm_set_duty(out);
+
         s_cal_sum += rpm;
+        s_cal_duty_sum += out;
         s_cal_sample_cnt++;
+
         if (s_cal_sample_cnt >= FAN_CAL_SAMPLES_PER_POINT) {
-            uint32_t avg = s_cal_sum / (uint32_t)s_cal_sample_cnt;
-            s_cal_result[s_cal_index].duty = s_cal_duty;
-            s_cal_result[s_cal_index].rpm = avg;
+            uint32_t avg_rpm = s_cal_sum / (uint32_t)s_cal_sample_cnt;
+            float avg_duty = s_cal_duty_sum / (float)s_cal_sample_cnt;
+
+            s_cal_result[s_cal_index].duty = avg_duty;
+            s_cal_result[s_cal_index].rpm = avg_rpm;
 
             ESP_LOGI(TAG, "校准点 %d/%d 完成: duty=%.1f%% rpm=%" PRIu32,
-                     s_cal_index + 1, s_cal_total, s_cal_duty, avg);
+                     s_cal_index + 1, s_cal_total, avg_duty, avg_rpm);
 
             s_cal_index++;
             s_st.cal_done = (uint8_t)s_cal_index;
@@ -770,6 +854,10 @@ esp_err_t fan_ctrl_start_calibration(int samples)
     s_cal_settle_need = 0;
     s_cal_sample_cnt = 0;
     s_cal_sum = 0;
+    s_cal_duty_sum = 0.0f;
+    s_cal_target = 0;
+    s_cal_duty_base = 0.0f;
+    s_cal_integ = 0.0f;
     s_cal_state = CAL_SPINUP;
     s_st.calibrating = true;
     s_st.cal_total = (uint8_t)samples;
@@ -785,9 +873,10 @@ esp_err_t fan_ctrl_start_calibration(int samples)
     ESP_LOGI(TAG, "开始自动校准: %d 个采样点，预计 %d 秒",
              samples,
              (FAN_CAL_SPINUP_MS +
-              FAN_CAL_FIRST_SETTLE_MS +
-              (samples - 1) * FAN_CAL_SETTLE_MS +
-              samples * FAN_CAL_SAMPLES_PER_POINT * FAN_CTRL_PERIOD_MS) / 1000);
+              FAN_CAL_FIRST_SETTLE_MS + FAN_CAL_CLOSED_SETTLE_MS +
+              FAN_CAL_SAMPLES_PER_POINT * FAN_CTRL_PERIOD_MS +
+              (samples - 1) * (FAN_CAL_SETTLE_MS + FAN_CAL_CLOSED_SETTLE_MS +
+                               FAN_CAL_SAMPLES_PER_POINT * FAN_CTRL_PERIOD_MS)) / 1000);
     return ESP_OK;
 }
 

@@ -59,6 +59,13 @@
 #define FAN_CAL_SETTLE_MS            10000
 /** 每个校准点连续采样的次数（每次间隔一个控制周期） */
 #define FAN_CAL_SAMPLES_PER_POINT    4
+/** 开环建立工作点后，启用闭环稳定的时长（毫秒） */
+#define FAN_CAL_CLOSED_SETTLE_MS     2000
+/** 校准闭环 PI 参数：围绕开环工作点做小幅修正 */
+#define FAN_CAL_PI_KP                0.02f
+#define FAN_CAL_PI_KI                0.01f
+#define FAN_CAL_PI_ERR_MAX           300.0f
+#define FAN_CAL_PI_INTEG_MAX         15.0f
 /** 自动校准扫描的起始占空比（%），终点固定为 100% */
 #define FAN_CAL_START_DUTY           20.0f
 

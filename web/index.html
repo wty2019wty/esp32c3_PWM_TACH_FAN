@@ -350,7 +350,7 @@
     <div class="progress"><div id="calBar"></div></div>
     <div class="cal-text" id="calText">未校准</div>
     <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
-      全速起转 2 秒 → 20% 稳定 10 秒 → 其余点各稳定 5 秒后采样。
+      每个点：开环稳定（首点 10 秒，其余 5 秒）→ 闭环稳定 2 秒 → 闭环采样。
     </p>
   </section>
 
@@ -653,7 +653,7 @@
     if (s.cal) {
       const pct = s.cal_total ? Math.round((s.cal_done / s.cal_total) * 100) : 0;
       els.calBar.style.width = pct + '%';
-      els.calText.textContent = `校准中 ${s.cal_done}/${s.cal_total}（保持风扇供电，约 37 秒）`;
+      els.calText.textContent = `校准中 ${s.cal_done}/${s.cal_total}（保持风扇供电，约 47 秒）`;
       els.calText.className = 'cal-text active';
       els.startCal.disabled = true;
     } else {
