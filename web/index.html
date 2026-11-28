@@ -283,13 +283,14 @@
     <div class="logo">🌀</div>
     <div>
       <h1>ESP32-C3 风扇控制台</h1>
-      <p>Web Serial · GPIO1 PWM · GPIO2 TACH</p>
+      <p>Web Serial / WebUSB · GPIO1 PWM · GPIO2 TACH</p>
     </div>
   </div>
   <div class="conn">
     <span id="connDot" class="dot"></span>
     <span id="connText">未连接</span>
     <button id="btnConnect" class="primary">连接设备</button>
+    <button id="btnUsb" title="通过 WebUSB 直连（安卓 Chrome 使用）">USB</button>
   </div>
 </header>
 
@@ -385,6 +386,9 @@
 
   <section class="card log-card">
     <h2>串口输出</h2>
+    <p style="font-size:12px;color:var(--muted);margin:0 0 10px">
+      桌面 Chrome / Edge 用「串口连接」；安卓 Chrome 用 USB-C OTG 把开发板的原生 USB 口接到手机后点「USB 连接」（页面需通过 HTTPS 或 localhost 打开）。
+    </p>
     <div class="log" id="log"></div>
   </section>
 </main>
@@ -399,6 +403,7 @@
     connDot: $('connDot'),
     connText: $('connText'),
     btnConnect: $('btnConnect'),
+    btnUsb: $('btnUsb'),
     rpm: $('rpm'),
     mode: $('mode'),
     state: $('state'),
@@ -425,19 +430,43 @@
   };
 
   const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
+  let decoder = new TextDecoder();
 
   const MODE_TEXT = { off: 'off · 关闭', manual: 'manual · 手动', auto: 'auto · 闭环' };
   const STATE_TEXT = { idle: '空闲', spinup: '起转中', running: '运行', stall: '停转保护', calibrating: '校准中' };
   const ANSI_RE = /\x1b\[[0-9;?]*[ -\/]*[@-~]/g;
 
-  let port = null;
-  let reader = null;
-  let writer = null;
+  /* WebUSB：ESP32-C3/S3 原生 USB（USB Serial/JTAG）以 CDC-ACM 设备呈现 */
+  const USB_FILTERS = [
+    { vendorId: 0x303A, productId: 0x1001 }, // ESP32-C3/S3 原生 USB Serial/JTAG
+    { vendorId: 0x303A },                    // 其他 Espressif 设备兜底
+  ];
+  // 安卓 Chrome 建议每次只收 64 字节，避免大批量传输丢包
+  const USB_TRANSFER_SIZE = 64;
+
+  const hasSerial = 'serial' in navigator;
+  const hasUsb = 'usb' in navigator;
+  const isAndroid = /Android/i.test(navigator.userAgent || '');
+
+  /* 串口（Web Serial）状态 */
+  let serialPort = null;
+  let serialReader = null;
+  let serialWriter = null;
+
+  /* USB（WebUSB）状态 */
+  let usbDevice = null;
+  let usbDataIface = null;
+  let usbCommIface = null;
+  let usbEndpointIn = null;
+  let usbEndpointOut = null;
+  let usbReadToken = 0;
+  let usbDisconnectHandler = null;
+
   let pollTimer = null;
   let writeChain = Promise.resolve();
   let rxBuffer = '';
   let connected = false;
+  let transportKind = '';   // 'serial' | 'usb'
   let teardownDone = false;
   let lastPointsKey = '';
 
@@ -467,12 +496,35 @@
     return s.replace(ANSI_RE, '');
   }
 
-  function setConnected(v) {
+  function messageOf(e) {
+    return e && e.message ? e.message : String(e);
+  }
+
+  function primaryTransport() {
+    if (isAndroid && hasUsb) return 'usb';
+    if (hasSerial) return 'serial';
+    if (hasUsb) return 'usb';
+    return null;
+  }
+
+  function primaryLabel() {
+    const kind = primaryTransport();
+    if (kind === 'usb') return 'USB 连接';
+    if (kind === 'serial') return '串口连接';
+    return '连接设备';
+  }
+
+  function setConnected(v, kind) {
     connected = v;
+    transportKind = v ? (kind || '') : '';
     els.connDot.classList.toggle('on', v);
-    els.connText.textContent = v ? '已连接' : '未连接';
-    els.btnConnect.textContent = v ? '断开连接' : '连接设备';
+    els.connText.textContent = v
+      ? (transportKind === 'usb' ? '已连接 · USB' : '已连接 · 串口')
+      : '未连接';
+    els.btnConnect.textContent = v ? '断开连接' : primaryLabel();
+    els.btnConnect.classList.toggle('primary', !v);
     els.btnConnect.classList.toggle('danger', v);
+    els.btnUsb.hidden = v || !hasUsb || !hasSerial || isAndroid;
     document.querySelectorAll('[data-need-conn]').forEach((el) => {
       el.disabled = !v;
     });
@@ -492,38 +544,53 @@
     }
   }
 
-  /* ---------------- 串口收发 ---------------- */
+  /* ---------------- 连接管理 ---------------- */
 
-  async function connect() {
-    if (!('serial' in navigator)) {
+  function reportConnectError(e, label) {
+    if (e && (e.name === 'NotFoundError' || e.name === 'AbortError')) {
+      log('[取消] 未选择' + label + '设备');
+      return;
+    }
+    const msg = messageOf(e);
+    let hint = '';
+    if (label === 'USB' && /claim|access|denied|not permitted|unable/i.test(msg)) {
+      hint = '。桌面系统可能已用串口驱动占用该设备，请改用串口连接；安卓请关闭其他占用该 USB 的应用';
+    }
+    setBanner('连接失败：' + msg + hint, 'error');
+    log('[连接失败] ' + msg, true);
+  }
+
+  async function connectSerial() {
+    if (!hasSerial) {
       setBanner('当前环境不支持 Web Serial。请使用 Chrome / Edge 桌面版，并通过 http://localhost 访问本页。', 'error');
       return;
     }
 
+    els.btnConnect.disabled = true;
     try {
       teardownDone = false;
-      port = await navigator.serial.requestPort();
-      await port.open({ baudRate: 115200 });
-      writer = port.writable.getWriter();
-      reader = port.readable.getReader();
-      setConnected(true);
+      rxBuffer = '';
+      decoder = new TextDecoder();
+      serialPort = await navigator.serial.requestPort();
+      await serialPort.open({ baudRate: 115200 });
+      serialWriter = serialPort.writable.getWriter();
+      serialReader = serialPort.readable.getReader();
+      setConnected(true, 'serial');
       setBanner('');
-      log('[已连接] 波特率 115200');
-      startReadLoop();
+      log('[已连接] 串口 · 波特率 115200');
+      startSerialRead();
       send('fan json');
       pollTimer = setInterval(() => send('fan json'), 1000);
     } catch (e) {
-      if (e && e.name === 'NotFoundError') {
-        log('[取消] 未选择串口设备');
-      } else {
-        setBanner('连接失败：' + (e && e.message ? e.message : e), 'error');
-        log('[连接失败] ' + (e && e.message ? e.message : e), true);
-      }
+      reportConnectError(e, '串口');
       await teardown();
+    } finally {
+      els.btnConnect.disabled = false;
     }
   }
 
-  function startReadLoop() {
+  function startSerialRead() {
+    const reader = serialReader;
     if (!reader) return;
     (async () => {
       try {
@@ -533,7 +600,7 @@
           if (value) handleData(decoder.decode(value, { stream: true }));
         }
       } catch (e) {
-        if (connected) log('[读取中断] ' + e.message, true);
+        if (connected) log('[读取中断] ' + messageOf(e), true);
       } finally {
         if (connected) {
           await teardown();
@@ -543,35 +610,250 @@
     })();
   }
 
+  /* ---------------- WebUSB 收发 ---------------- */
+
+  async function connectUsb() {
+    if (!hasUsb) {
+      setBanner('当前浏览器不支持 WebUSB。安卓请使用 Chrome，并通过 HTTPS 或 localhost 打开本页。', 'error');
+      return;
+    }
+    if (!window.isSecureContext) {
+      setBanner('WebUSB 需要安全上下文（HTTPS 或 localhost）。请把本页放到 HTTPS 站点，或在 chrome://flags/#unsafely-treat-insecure-origin-as-secure 中加入当前地址。', 'error');
+      return;
+    }
+
+    els.btnConnect.disabled = true;
+    try {
+      teardownDone = false;
+      rxBuffer = '';
+      decoder = new TextDecoder();
+      const device = await navigator.usb.requestDevice({ filters: USB_FILTERS });
+      try {
+        await openUsb(device);
+      } catch (e) {
+        // 上一次会话异常结束时可能残留状态，复位后重试一次
+        log('[USB] 首次打开失败，复位后重试：' + messageOf(e), true);
+        try { await device.reset(); } catch (_) { /* ignore */ }
+        await openUsb(device);
+      }
+    } catch (e) {
+      reportConnectError(e, 'USB');
+      await teardown();
+    } finally {
+      els.btnConnect.disabled = false;
+    }
+  }
+
+  async function openUsb(device) {
+    try {
+      await device.open();
+      if (!device.configuration) {
+        await device.selectConfiguration(1);
+      }
+      const config = device.configuration;
+      if (!config) throw new Error('无法读取 USB 配置描述符');
+
+      // 1. 找到 CDC 控制接口（class 0x02），用于下发线路参数
+      usbCommIface = null;
+      const comm = config.interfaces.find((it) =>
+        it.alternates.some((a) => a.interfaceClass === 0x02));
+      if (comm) {
+        try {
+          await device.claimInterface(comm.interfaceNumber);
+          usbCommIface = comm.interfaceNumber;
+        } catch (e) {
+          log('[USB] 无法占用 CDC 控制接口，继续尝试数据接口：' + messageOf(e));
+        }
+      }
+
+      // 2. 找到同时带 bulk IN/OUT 的接口，优先 CDC 数据类（0x0A）
+      let best = null;
+      for (const it of config.interfaces) {
+        for (let altIdx = 0; altIdx < it.alternates.length; altIdx++) {
+          const alt = it.alternates[altIdx];
+          const epIn = alt.endpoints.find((ep) => ep.type === 'bulk' && ep.direction === 'in');
+          const epOut = alt.endpoints.find((ep) => ep.type === 'bulk' && ep.direction === 'out');
+          if (!epIn || !epOut) continue;
+          const score = alt.interfaceClass === 0x0A ? 0 : (alt.interfaceClass === 0xFF ? 1 : 2);
+          if (!best || score < best.score) {
+            best = { iface: it, altIdx, epIn, epOut, score };
+          }
+        }
+      }
+      if (!best) {
+        throw new Error('未找到可用的 USB 批量端点，设备可能不在 CDC 串口模式');
+      }
+
+      await device.claimInterface(best.iface.interfaceNumber);
+      if (best.altIdx !== 0) {
+        try {
+          await device.selectAlternateInterface(best.iface.interfaceNumber, best.altIdx);
+        } catch (e) { /* 未使用多配置时忽略 */ }
+      }
+      if (usbCommIface === best.iface.interfaceNumber) {
+        usbCommIface = null;
+      }
+
+      // 3. CDC-ACM 初始化：ESP32 原生 USB 会忽略，但标准 CDC 设备需要
+      const ctrlIndex = usbCommIface !== null ? usbCommIface : best.iface.interfaceNumber;
+      try {
+        await device.controlTransferOut({
+          requestType: 'class',
+          recipient: 'interface',
+          request: 0x20, // SET_LINE_CODING：115200 8N1
+          value: 0,
+          index: ctrlIndex,
+        }, new Uint8Array([0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08]));
+      } catch (e) { /* 忽略不支持的线路参数请求 */ }
+      try {
+        await device.controlTransferOut({
+          requestType: 'class',
+          recipient: 'interface',
+          request: 0x22, // SET_CONTROL_LINE_STATE：DTR + RTS
+          value: 0x03,
+          index: ctrlIndex,
+        });
+      } catch (e) { /* 同上 */ }
+
+      usbDevice = device;
+      usbDataIface = best.iface.interfaceNumber;
+      usbEndpointIn = best.epIn.endpointNumber;
+      usbEndpointOut = best.epOut.endpointNumber;
+
+      usbDisconnectHandler = (ev) => {
+        if (ev.device === device) {
+          teardown().then(() => setBanner('USB 设备已拔出或重启，请重新连接。', 'warn'));
+        }
+      };
+      navigator.usb.addEventListener('disconnect', usbDisconnectHandler);
+
+      const token = ++usbReadToken;
+      setConnected(true, 'usb');
+      setBanner('');
+      log(`[已连接] USB · ${device.productName || 'Espressif 设备'}`
+        + ` (VID 0x${device.vendorId.toString(16)}, PID 0x${device.productId.toString(16)})`);
+      startUsbRead(token);
+      await send('fan json');
+      pollTimer = setInterval(() => send('fan json'), 1000);
+    } catch (e) {
+      usbDevice = null;
+      usbDataIface = null;
+      usbCommIface = null;
+      usbEndpointIn = null;
+      usbEndpointOut = null;
+      try { if (device.opened) await device.close(); } catch (_) { /* ignore */ }
+      throw e;
+    }
+  }
+
+  function startUsbRead(token) {
+    const device = usbDevice;
+    const epIn = usbEndpointIn;
+    if (!device || epIn === null) return;
+    (async () => {
+      let softErrors = 0;
+      while (connected && token === usbReadToken) {
+        let result;
+        try {
+          result = await device.transferIn(epIn, USB_TRANSFER_SIZE);
+        } catch (e) {
+          if (!connected || token !== usbReadToken) return;
+          const msg = messageOf(e);
+          // 安卓偶发传输错误：短暂等待后重试，连续失败则断开
+          if (/transfer error has occurred/i.test(msg) && softErrors < 5) {
+            softErrors++;
+            await new Promise((r) => setTimeout(r, 10));
+            continue;
+          }
+          log('[读取中断] ' + msg, true);
+          await teardown();
+          setBanner('设备已断开，请重新连接。', 'warn');
+          return;
+        }
+        softErrors = 0;
+        if (!connected || token !== usbReadToken) return;
+        if (result.status === 'stall') {
+          try { await device.clearHalt('in', epIn); } catch (e) { /* ignore */ }
+          continue;
+        }
+        if (result.status === 'ok' && result.data && result.data.byteLength) {
+          handleData(decoder.decode(result.data, { stream: true }));
+        }
+      }
+    })();
+  }
+
+  /* ---------------- 断开与发送 ---------------- */
+
   async function teardown() {
     if (teardownDone) return;
     teardownDone = true;
     clearInterval(pollTimer);
     pollTimer = null;
 
-    const r = reader;
-    const w = writer;
-    const p = port;
-    reader = null;
-    writer = null;
-    port = null;
+    const wasConnected = connected;
+    const kind = transportKind;
+    const r = serialReader;
+    const w = serialWriter;
+    const sp = serialPort;
+    const dev = usbDevice;
+    const dataIface = usbDataIface;
+    const commIface = usbCommIface;
 
-    try { if (r) { await r.cancel(); r.releaseLock(); } } catch (e) { /* ignore */ }
-    try { if (w) w.releaseLock(); } catch (e) { /* ignore */ }
-    try { if (p) await p.close(); } catch (e) { /* ignore */ }
+    serialReader = null;
+    serialWriter = null;
+    serialPort = null;
+    usbDevice = null;
+    usbDataIface = null;
+    usbCommIface = null;
+    usbEndpointIn = null;
+    usbEndpointOut = null;
+    usbReadToken++;
+
+    if (usbDisconnectHandler) {
+      try { navigator.usb.removeEventListener('disconnect', usbDisconnectHandler); } catch (e) { /* ignore */ }
+      usbDisconnectHandler = null;
+    }
+
+    if (kind === 'usb' && dev) {
+      try {
+        if (dev.opened) {
+          if (dataIface !== null) await dev.releaseInterface(dataIface);
+          if (commIface !== null && commIface !== dataIface) await dev.releaseInterface(commIface);
+        }
+      } catch (e) { /* ignore */ }
+      try { if (dev.opened) await dev.close(); } catch (e) { /* ignore */ }
+    } else {
+      try { if (r) { await r.cancel(); r.releaseLock(); } } catch (e) { /* ignore */ }
+      try { if (w) w.releaseLock(); } catch (e) { /* ignore */ }
+      try { if (sp) await sp.close(); } catch (e) { /* ignore */ }
+    }
 
     setConnected(false);
-    log('[已断开]');
+    if (wasConnected) log('[已断开]');
   }
 
   function send(cmd) {
-    if (!writer) return Promise.resolve();
+    if (!connected) return Promise.resolve();
     const payload = encoder.encode(cmd + '\n');
-    writeChain = writeChain
-      .then(() => writer.write(payload))
-      .catch((e) => {
-        log('[发送失败] ' + (e && e.message ? e.message : e), true);
-      });
+
+    if (transportKind === 'usb') {
+      writeChain = writeChain
+        .then(async () => {
+          if (!usbDevice || usbEndpointOut === null) return;
+          const result = await usbDevice.transferOut(usbEndpointOut, payload);
+          if (result.status !== 'ok') throw new Error('USB 写入状态：' + result.status);
+        })
+        .catch((e) => {
+          log('[发送失败] ' + messageOf(e), true);
+        });
+    } else {
+      writeChain = writeChain
+        .then(() => serialWriter && serialWriter.write(payload))
+        .catch((e) => {
+          log('[发送失败] ' + messageOf(e), true);
+        });
+    }
     return writeChain;
   }
 
@@ -716,8 +998,18 @@
   /* ---------------- 事件绑定 ---------------- */
 
   els.btnConnect.addEventListener('click', () => {
-    if (connected) teardown();
-    else connect();
+    if (connected) {
+      teardown();
+      return;
+    }
+    const kind = primaryTransport();
+    if (kind === 'usb') connectUsb();
+    else if (kind === 'serial') connectSerial();
+    else setBanner('当前浏览器不支持 Web Serial / WebUSB，无法连接设备。', 'error');
+  });
+
+  els.btnUsb.addEventListener('click', () => {
+    if (!connected) connectUsb();
   });
 
   document.querySelectorAll('[data-mode]').forEach((btn) => {
@@ -788,12 +1080,19 @@
 
   /* ---------------- 环境检查 ---------------- */
 
-  if (!('serial' in navigator)) {
-    setBanner('当前浏览器不支持 Web Serial。请使用 Chrome / Edge 桌面版。', 'error');
+  els.btnUsb.hidden = !(hasSerial && hasUsb && !isAndroid);
+
+  if (location.protocol === 'file:') {
+    setBanner('检测到 file:// 打开方式，Web Serial / WebUSB 需要安全上下文。请在本工程目录运行 python -m http.server 8000，再访问 http://localhost:8000/web/。', 'error');
     els.btnConnect.disabled = true;
-  } else if (location.protocol === 'file:') {
-    setBanner('检测到 file:// 打开方式，Web Serial 需要安全上下文。请在本工程目录运行 python -m http.server 8000，再访问 http://localhost:8000/web/。', 'error');
+  } else if (!window.isSecureContext) {
+    setBanner('当前页面不是安全上下文（HTTPS / localhost），浏览器不会开放 Web Serial / WebUSB。安卓 Chrome 请把本页部署到 HTTPS 站点，或在 chrome://flags/#unsafely-treat-insecure-origin-as-secure 中把当前地址加入白名单后重新加载。', 'error');
     els.btnConnect.disabled = true;
+  } else if (!hasSerial && !hasUsb) {
+    setBanner('当前浏览器不支持 Web Serial / WebUSB。桌面请使用 Chrome / Edge；安卓请使用 Chrome 并确认设备支持 USB OTG。', 'error');
+    els.btnConnect.disabled = true;
+  } else if (!hasSerial && hasUsb) {
+    log('检测到移动端环境：将通过 WebUSB 连接。请用 USB-C OTG 转接头把开发板的原生 USB 口接到手机。');
   }
 
   setConnected(false);

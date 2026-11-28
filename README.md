@@ -126,11 +126,18 @@ fan> fan save
 配置已保存
 ```
 
-## 网页控制（Web Serial）
+## 网页控制（Web Serial / WebUSB）
 
-`web/index.html` 是一个无需安装的网页控制台，通过浏览器 Web Serial API 直接与风扇控制器通信。
+`web/index.html` 是一个无需安装的网页控制台，支持两种连接方式：
 
-### 打开方式
+| 平台 | 连接方式 | 说明 |
+| --- | --- | --- |
+| 桌面 Chrome / Edge | Web Serial | 在串口选择框里选 ESP32-C3 对应的 COM 口 |
+| 安卓 Chrome | WebUSB | 用 USB-C OTG 直连原生 USB 口；安卓 Chrome 不支持 Web Serial |
+
+两种方式使用完全相同的命令协议，界面功能也一致。
+
+### 桌面（Web Serial）
 
 Web Serial 要求安全上下文（HTTPS 或 localhost），不能直接双击 `file://` 打开。在工程根目录启动一个本地静态服务器：
 
@@ -144,7 +151,23 @@ python -m http.server 8000
 http://localhost:8000/web/
 ```
 
-点击「连接设备」，在浏览器弹出的串口选择框中选择 ESP32-C3 对应的 COM 口即可。
+点击「串口连接」，在浏览器弹出的串口选择框中选择 ESP32-C3 对应的 COM 口即可。
+
+### 安卓（WebUSB）
+
+1. 用 **USB-C OTG 转接头**把开发板接到手机，必须使用 ESP32-C3 的**原生 USB 口**（板上有两个 Type-C 时，通常是丝印 `USB` / `USB-Serial-JTAG` 的那个，对应 GPIO18/19）。
+2. 页面必须通过 **HTTPS 或 localhost** 打开，安卓 Chrome 才会开放 WebUSB。页面是纯静态文件，推荐直接部署到任意 HTTPS 静态托管（GitHub Pages、Cloudflare Pages 等）。局域网临时调试可以二选一：
+   - 在手机 Chrome 打开 `chrome://flags/#unsafely-treat-insecure-origin-as-secure`，把 `http://<电脑局域网IP>:8000` 加入白名单后重启浏览器；
+   - 用 mkcert 之类的工具签发局域网证书，并把根证书装到手机上，通过 HTTPS 访问。
+3. 点击「USB 连接」，在弹窗中选择 `USB JTAG/serial debug unit`（Espressif，VID `0x303A`）并允许访问。首次授权后，插拔设备可能需要重新选择一次。
+4. 连接成功后状态显示「已连接 · USB」，之后的使用与桌面端一致。
+
+注意事项：
+
+- 同一时刻只能有一个程序占用设备。烧录新固件前，请先在网页上点击「断开连接」，并关闭 `idf.py monitor` 或其他串口工具。
+- 桌面端请优先使用「串口连接」：Windows / macOS / Linux 通常已由系统 CDC 驱动占用 USB 接口，WebUSB 会报接口占用错误。
+- 手机必须支持 USB OTG；部分机型需要在系统设置里手动打开 OTG。
+- 开发板重启（例如烧录后）会触发 USB 重新枚举，网页会提示断开，重新点按连接即可。
 
 ### 功能
 
@@ -156,8 +179,6 @@ http://localhost:8000/web/
 - 保存配置 / 恢复出厂设置
 
 页面通过固件的 `fan json` 命令每秒轮询一次状态，解析单行 JSON 后更新界面。
-
-> 同一时刻只能有一个程序占用串口。烧录新固件前，请先在网页上点击「断开连接」，并关闭 `idf.py monitor`。
 
 ## 代码结构
 
