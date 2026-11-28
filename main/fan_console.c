@@ -1,17 +1,19 @@
 /**
  * @file fan_console.c
- * @brief 串口命令行：查看状态、切换模式、设置占空比/目标转速、保存配置
+ * @brief 串口命令行：状态查看、模式切换、自动校准、点表管理
  *
  * 命令一览：
- *   fan status              查看完整状态
- *   fan mode                查看当前模式
- *   fan mode off|manual|auto
- *   fan duty <0-100>        设置手动占空比并切到 manual
- *   fan rpm <target>        设置闭环目标转速并切到 auto
- *   fan min <rpm>           设置转速下限
- *   fan max <rpm>           设置转速上限
- *   fan save                保存配置到 NVS
- *   fan reset               恢复出厂默认参数
+ *   fan status                    查看完整状态
+ *   fan mode [off|manual|auto]    查看/切换控制模式
+ *   fan duty <0-100>              设置手动占空比并切到 manual
+ *   fan rpm <target>              设置闭环目标转速并切到 auto
+ *   fan cal [n]                   自动校准（n 为采样点数，默认 5）
+ *   fan point list                列出校准点
+ *   fan point add <duty> <rpm>    手动添加校准点
+ *   fan point del <id>            删除指定校准点
+ *   fan point reset               恢复默认点表
+ *   fan save                      保存配置到 NVS
+ *   fan reset                     恢复出厂默认参数与点表
  */
 #include "fan_console.h"
 
@@ -39,10 +41,14 @@ static void print_help(void)
     printf("  fan mode off|manual|auto   切换控制模式\n");
     printf("  fan duty <0-100>           设置手动占空比(%%)\n");
     printf("  fan rpm <target>           设置闭环目标转速(RPM)\n");
-    printf("  fan min <rpm>              设置转速下限\n");
-    printf("  fan max <rpm>              设置转速上限\n");
+    printf("  fan cal [n]                自动校准, n=采样点数(默认%d, %d~%d)\n",
+           FAN_CAL_DEFAULT_SAMPLES, FAN_CAL_MIN_SAMPLES, FAN_CAL_MAX_SAMPLES);
+    printf("  fan point list             查看校准点表\n");
+    printf("  fan point add <duty> <rpm> 手动添加校准点\n");
+    printf("  fan point del <id>         删除指定校准点\n");
+    printf("  fan point reset            恢复默认点表\n");
     printf("  fan save                   保存配置到 NVS\n");
-    printf("  fan reset                  恢复出厂默认参数\n");
+    printf("  fan reset                  恢复出厂默认参数与点表\n");
     printf("\n");
 }
 
@@ -68,6 +74,17 @@ static bool parse_uint_arg(const char *s, uint32_t *out)
     return true;
 }
 
+static bool parse_int_arg(const char *s, int *out)
+{
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0') {
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
 static void print_status(void)
 {
     fan_status_t st;
@@ -80,11 +97,36 @@ static void print_status(void)
     printf(" target rpm  : %" PRIu32 "\n", st.target_rpm);
     printf(" duty        : %.1f %%\n", st.duty);
     printf(" manual duty : %.1f %%\n", st.manual_duty);
-    printf(" rpm range   : %" PRIu32 " ~ %" PRIu32 "\n", st.min_rpm, st.max_rpm);
+    printf(" points      : %u (%" PRIu32 " ~ %" PRIu32 " RPM)\n",
+           st.point_count, st.rpm_min, st.rpm_max);
     printf(" min duty    : %.1f %%\n", st.min_duty);
+    if (st.calibrating) {
+        printf(" calibrating : yes (%u/%u)\n", st.cal_done, st.cal_total);
+    } else {
+        printf(" calibrating : no\n");
+    }
     printf(" restarts    : %" PRIu32 "\n", st.restart_count);
     printf(" uptime      : %" PRIu32 " s\n", st.run_time_s);
     printf(" tach pulses : %" PRIu32 " / period\n", fan_tach_get_last_pulses());
+    printf("-----------------------------------------\n");
+}
+
+static void print_points(void)
+{
+    int n = fan_ctrl_get_point_count();
+    if (n <= 0) {
+        printf("点表为空\n");
+        return;
+    }
+
+    printf("-----------------------------------------\n");
+    printf(" id   duty(%%)    rpm\n");
+    for (int i = 0; i < n; i++) {
+        fan_point_t p;
+        if (fan_ctrl_get_point(i, &p)) {
+            printf(" %2d   %6.1f  %6" PRIu32 "\n", i, p.duty, p.rpm);
+        }
+    }
     printf("-----------------------------------------\n");
 }
 
@@ -150,32 +192,86 @@ static int cmd_fan(int argc, char **argv)
         return 0;
     }
 
-    if (strcmp(sub, "min") == 0) {
-        uint32_t rpm;
-        if (argc < 3 || !parse_uint_arg(argv[2], &rpm)) {
-            printf("用法: fan min <rpm>\n");
+    if (strcmp(sub, "cal") == 0) {
+        int samples = FAN_CAL_DEFAULT_SAMPLES;
+        if (argc >= 3) {
+            uint32_t v;
+            if (!parse_uint_arg(argv[2], &v) || v < FAN_CAL_MIN_SAMPLES || v > FAN_CAL_MAX_SAMPLES) {
+                printf("用法: fan cal [%d~%d]\n", FAN_CAL_MIN_SAMPLES, FAN_CAL_MAX_SAMPLES);
+                return 1;
+            }
+            samples = (int)v;
+        }
+
+        esp_err_t err = fan_ctrl_start_calibration(samples);
+        if (err == ESP_OK) {
+            printf("自动校准已启动, %d 个采样点, 请等待完成...\n", samples);
+        } else if (err == ESP_ERR_INVALID_STATE) {
+            printf("正在校准中, 请等待完成\n");
+            return 1;
+        } else {
+            printf("启动校准失败: %s\n", esp_err_to_name(err));
             return 1;
         }
-        fan_status_t st;
-        fan_ctrl_get_status(&st);
-        fan_ctrl_set_rpm_range(rpm, st.max_rpm);
-        fan_ctrl_get_status(&st);
-        printf("转速下限已设为 %" PRIu32 " RPM\n", st.min_rpm);
         return 0;
     }
 
-    if (strcmp(sub, "max") == 0) {
-        uint32_t rpm;
-        if (argc < 3 || !parse_uint_arg(argv[2], &rpm)) {
-            printf("用法: fan max <rpm>\n");
+    if (strcmp(sub, "point") == 0) {
+        if (argc < 3) {
+            printf("用法: fan point <list|add|del|reset>\n");
+            return 0;
+        }
+
+        const char *act = argv[2];
+
+        if (strcmp(act, "list") == 0) {
+            print_points();
+            return 0;
+        }
+
+        if (strcmp(act, "add") == 0) {
+            float duty;
+            uint32_t rpm;
+            if (argc < 5 ||
+                !parse_float_arg(argv[3], &duty) ||
+                !parse_uint_arg(argv[4], &rpm) ||
+                duty < 0.0f || duty > 100.0f || rpm == 0) {
+                printf("用法: fan point add <duty 0-100> <rpm>\n");
+                return 1;
+            }
+            esp_err_t err = fan_ctrl_add_point(duty, rpm);
+            if (err == ESP_OK) {
+                printf("已添加校准点: duty=%.1f%% rpm=%" PRIu32 "\n", duty, rpm);
+                return 0;
+            }
+            printf("添加失败: %s\n", esp_err_to_name(err));
             return 1;
         }
-        fan_status_t st;
-        fan_ctrl_get_status(&st);
-        fan_ctrl_set_rpm_range(st.min_rpm, rpm);
-        fan_ctrl_get_status(&st);
-        printf("转速上限已设为 %" PRIu32 " RPM\n", st.max_rpm);
-        return 0;
+
+        if (strcmp(act, "del") == 0) {
+            int id;
+            if (argc < 4 || !parse_int_arg(argv[3], &id)) {
+                printf("用法: fan point del <id>\n");
+                return 1;
+            }
+            esp_err_t err = fan_ctrl_del_point(id);
+            if (err == ESP_OK) {
+                printf("已删除校准点 %d\n", id);
+                return 0;
+            }
+            printf("删除失败: 索引无效\n");
+            return 1;
+        }
+
+        if (strcmp(act, "reset") == 0 || strcmp(act, "rest") == 0) {
+            fan_ctrl_reset_points();
+            printf("点表已恢复默认\n");
+            return 0;
+        }
+
+        printf("未知操作: %s\n", act);
+        printf("用法: fan point <list|add|del|reset>\n");
+        return 1;
     }
 
     if (strcmp(sub, "save") == 0) {
@@ -189,7 +285,7 @@ static int cmd_fan(int argc, char **argv)
 
     if (strcmp(sub, "reset") == 0) {
         fan_ctrl_reset_default();
-        printf("已恢复出厂默认参数\n");
+        printf("已恢复出厂默认参数与点表\n");
         return 0;
     }
 
@@ -230,7 +326,7 @@ esp_err_t fan_console_start(void)
 
     const esp_console_cmd_t fan_cmd = {
         .command = "fan",
-        .help    = "风扇控制命令 (status/mode/duty/rpm/min/max/save/reset)",
+        .help    = "风扇控制命令 (status/mode/duty/rpm/cal/point/save/reset)",
         .hint    = NULL,
         .func    = &cmd_fan,
     };

@@ -40,9 +40,25 @@
 #define FAN_DEFAULT_MODE_MANUAL      1        /* 1 = 手动占空比模式 */
 #define FAN_DEFAULT_DUTY_PCT         60.0f    /* 默认占空比 */
 #define FAN_DEFAULT_TARGET_RPM       1500     /* 闭环默认目标转速 */
-#define FAN_DEFAULT_MIN_RPM          500      /* 转速下限 */
-#define FAN_DEFAULT_MAX_RPM          3000     /* 转速上限 */
-#define FAN_DEFAULT_MIN_DUTY         20.0f    /* 维持运转的最低占空比 */
+#define FAN_DEFAULT_MIN_RPM          600      /* 点表为空时的兜底下限 */
+#define FAN_DEFAULT_MAX_RPM          3800     /* 点表为空时的兜底上限 */
+#define FAN_DEFAULT_MIN_DUTY         20.0f    /* 维持运转的最低占空比 % */
+
+/* ===================== 校准点表 ===================== */
+/** 点表最大容量 */
+#define FAN_MAX_POINTS               16
+/** 自动校准采样点数范围与默认值 */
+#define FAN_CAL_MIN_SAMPLES          2
+#define FAN_CAL_MAX_SAMPLES          10
+#define FAN_CAL_DEFAULT_SAMPLES      5
+/** 校准前全速起转时长（毫秒） */
+#define FAN_CAL_SPINUP_MS            2000
+/** 每个校准点的稳定时间（毫秒） */
+#define FAN_CAL_SETTLE_MS            2000
+/** 每个校准点连续采样的次数（每次间隔一个控制周期） */
+#define FAN_CAL_SAMPLES_PER_POINT    4
+/** 自动校准扫描的起始占空比（%），终点固定为 100% */
+#define FAN_CAL_START_DUTY           20.0f
 
 /* ===================== 闭环 PI 参数 ===================== */
 #define FAN_PI_KP                    0.03f    /* 比例系数（%/RPM） */

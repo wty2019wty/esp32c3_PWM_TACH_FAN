@@ -1,12 +1,13 @@
 /**
  * @file fan_ctrl.c
- * @brief 风扇控制任务：模式调度、闭环 PI、停转保护与配置持久化
+ * @brief 风扇控制任务：模式调度、基于校准点表的闭环 PI、自动校准、停转保护
  *
  * 控制流程（周期 FAN_CTRL_PERIOD_MS）：
  *   1. 采样 TACH 得到实测转速；
- *   2. 按当前模式计算目标占空比（关断 / 手动 / 闭环 PI）；
- *   3. 做停转检测，必要时触发全速重启；
- *   4. 写入 PWM。
+ *   2. 若正在自动校准，推进校准状态机；
+ *   3. 否则按当前模式计算目标占空比（关断 / 手动 / 闭环 PI）；
+ *   4. 做停转检测，必要时触发全速重启；
+ *   5. 写入 PWM。
  */
 #include "fan_ctrl.h"
 
@@ -31,6 +32,27 @@ static const char *TAG = "fan_ctrl";
 #define FAN_TASK_PRIO       5
 #define FAN_LOG_INTERVAL    20  /* 20 x 250ms = 5 秒打印一次状态 */
 
+/* ---------------- 出厂默认点表 ---------------- */
+
+static const fan_point_t s_default_points[] = {
+    { 20.0f,  600 },
+    { 40.0f, 1400 },
+    { 60.0f, 2200 },
+    { 80.0f, 3000 },
+    { 95.0f, 3800 },
+};
+
+#define FAN_DEFAULT_POINT_COUNT  ((int)(sizeof(s_default_points) / sizeof(s_default_points[0])))
+
+/* ---------------- 自动校准状态机 ---------------- */
+
+typedef enum {
+    CAL_NONE = 0,
+    CAL_SPINUP,   /* 全速起转 */
+    CAL_SETTLE,   /* 等待转速稳定 */
+    CAL_SAMPLE,   /* 连续采样求平均 */
+} cal_state_t;
+
 static fan_status_t      s_st;
 static SemaphoreHandle_t s_lock = NULL;
 static TaskHandle_t      s_task = NULL;
@@ -43,6 +65,151 @@ static int      s_restart_fail = 0;
 static int64_t  s_boot_us = 0;
 static bool     s_protected = false;  /* 停转保护已触发 */
 
+/* 校准点表（按 rpm 升序） */
+static fan_point_t s_points[FAN_MAX_POINTS];
+static int         s_point_cnt = 0;
+
+/* 自动校准运行变量 */
+static cal_state_t  s_cal_state = CAL_NONE;
+static int          s_cal_total = 0;
+static int          s_cal_index = 0;
+static int          s_cal_ticks = 0;
+static int          s_cal_sample_cnt = 0;
+static uint32_t     s_cal_sum = 0;
+static float        s_cal_duty = 0.0f;
+static fan_mode_t   s_cal_prev_mode = FAN_MODE_MANUAL;
+static fan_point_t  s_cal_result[FAN_CAL_MAX_SAMPLES];
+
+/* ---------------- 点表内部操作（调用前需持有 s_lock 或处于初始化阶段） ---------------- */
+
+static void pts_set_default(void)
+{
+    s_point_cnt = FAN_DEFAULT_POINT_COUNT;
+    memcpy(s_points, s_default_points, sizeof(s_default_points));
+}
+
+static void pts_sort(void)
+{
+    for (int i = 1; i < s_point_cnt; i++) {
+        fan_point_t key = s_points[i];
+        int j = i - 1;
+        while (j >= 0 && s_points[j].rpm > key.rpm) {
+            s_points[j + 1] = s_points[j];
+            j--;
+        }
+        s_points[j + 1] = key;
+    }
+}
+
+static uint32_t pts_low_rpm(void)
+{
+    return (s_point_cnt > 0) ? s_points[0].rpm : FAN_DEFAULT_MIN_RPM;
+}
+
+static uint32_t pts_high_rpm(void)
+{
+    return (s_point_cnt > 0) ? s_points[s_point_cnt - 1].rpm : FAN_DEFAULT_MAX_RPM;
+}
+
+static float pts_feedforward_duty(uint32_t target_rpm)
+{
+    if (s_point_cnt <= 0) {
+        return FAN_FF_MAX_DUTY;
+    }
+    if (s_point_cnt == 1) {
+        return s_points[0].duty;
+    }
+    if (target_rpm <= s_points[0].rpm) {
+        return s_points[0].duty;
+    }
+    if (target_rpm >= s_points[s_point_cnt - 1].rpm) {
+        return s_points[s_point_cnt - 1].duty;
+    }
+
+    for (int i = 0; i < s_point_cnt - 1; i++) {
+        if (target_rpm <= s_points[i + 1].rpm) {
+            uint32_t r0 = s_points[i].rpm;
+            uint32_t r1 = s_points[i + 1].rpm;
+            if (r1 <= r0) {
+                return s_points[i].duty;
+            }
+            float ratio = (float)(target_rpm - r0) / (float)(r1 - r0);
+            return s_points[i].duty + ratio * (s_points[i + 1].duty - s_points[i].duty);
+        }
+    }
+    return s_points[s_point_cnt - 1].duty;
+}
+
+static void pts_clamp_target(void)
+{
+    uint32_t lo = pts_low_rpm();
+    uint32_t hi = pts_high_rpm();
+    if (s_st.target_rpm < lo) {
+        s_st.target_rpm = lo;
+    }
+    if (s_st.target_rpm > hi) {
+        s_st.target_rpm = hi;
+    }
+}
+
+/**
+ * @brief 把当前点表写入 NVS（调用前需持有 s_lock）
+ */
+static bool pts_save_locked(void)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(FAN_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "点表保存失败(open): %s", esp_err_to_name(err));
+        return false;
+    }
+
+    err = nvs_set_u8(handle, "pnt_cnt", (uint8_t)s_point_cnt);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, "points", s_points,
+                           sizeof(fan_point_t) * (size_t)s_point_cnt);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "点表保存失败: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief 从 NVS 载入点表（初始化阶段调用，失败则使用默认点表）
+ */
+static void pts_load(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(FAN_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        pts_set_default();
+        return;
+    }
+
+    uint8_t cnt = 0;
+    size_t  size = sizeof(s_points);
+    esp_err_t err_cnt = nvs_get_u8(handle, "pnt_cnt", &cnt);
+    esp_err_t err_blob = nvs_get_blob(handle, "points", s_points, &size);
+    nvs_close(handle);
+
+    if (err_cnt == ESP_OK && err_blob == ESP_OK &&
+        cnt >= 1 && cnt <= FAN_MAX_POINTS &&
+        size == sizeof(fan_point_t) * (size_t)cnt) {
+        s_point_cnt = cnt;
+        pts_sort();
+    } else {
+        pts_set_default();
+    }
+}
+
+/* ---------------- 参数默认值 / 持久化 ---------------- */
+
 static void set_defaults(void)
 {
     memset(&s_st, 0, sizeof(s_st));
@@ -50,8 +217,6 @@ static void set_defaults(void)
     s_st.state       = FAN_STATE_IDLE;
     s_st.manual_duty = FAN_DEFAULT_DUTY_PCT;
     s_st.target_rpm  = FAN_DEFAULT_TARGET_RPM;
-    s_st.min_rpm     = FAN_DEFAULT_MIN_RPM;
-    s_st.max_rpm     = FAN_DEFAULT_MAX_RPM;
     s_st.min_duty    = FAN_DEFAULT_MIN_DUTY;
     s_st.duty        = 0.0f;
 }
@@ -61,10 +226,11 @@ esp_err_t fan_ctrl_load(void)
     nvs_handle_t handle;
     esp_err_t err = nvs_open(FAN_NVS_NAMESPACE, NVS_READONLY, &handle);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
-        /* 首次运行，保留默认值即可 */
+        pts_load();
         return ESP_OK;
     }
     if (err != ESP_OK) {
+        pts_load();
         return err;
     }
 
@@ -81,41 +247,22 @@ esp_err_t fan_ctrl_load(void)
     if (nvs_get_u32(handle, "target", &u32) == ESP_OK) {
         s_st.target_rpm = u32;
     }
-    if (nvs_get_u32(handle, "min_rpm", &u32) == ESP_OK) {
-        s_st.min_rpm = u32;
-    }
-    if (nvs_get_u32(handle, "max_rpm", &u32) == ESP_OK) {
-        s_st.max_rpm = u32;
-    }
     if (nvs_get_u16(handle, "min_duty", &u16) == ESP_OK) {
         s_st.min_duty = (float)u16 / 10.0f;
     }
 
     nvs_close(handle);
 
-    /* 简单的一致性纠正 */
-    if (s_st.max_rpm <= s_st.min_rpm) {
-        s_st.min_rpm = FAN_DEFAULT_MIN_RPM;
-        s_st.max_rpm = FAN_DEFAULT_MAX_RPM;
-    }
-    if (s_st.min_rpm < 100) {
-        s_st.min_rpm = 100;
-    }
-    if (s_st.max_rpm > 20000) {
-        s_st.max_rpm = 20000;
-    }
-    if (s_st.target_rpm < s_st.min_rpm) {
-        s_st.target_rpm = s_st.min_rpm;
-    }
-    if (s_st.target_rpm > s_st.max_rpm) {
-        s_st.target_rpm = s_st.max_rpm;
-    }
+    pts_load();
+
+    /* 一致性纠正 */
     if (s_st.manual_duty < 0.0f || s_st.manual_duty > 100.0f) {
         s_st.manual_duty = FAN_DEFAULT_DUTY_PCT;
     }
     if (s_st.min_duty < 0.0f || s_st.min_duty > 100.0f) {
         s_st.min_duty = FAN_DEFAULT_MIN_DUTY;
     }
+    pts_clamp_target();
 
     return ESP_OK;
 }
@@ -136,12 +283,6 @@ esp_err_t fan_ctrl_save(void)
     }
     if (err == ESP_OK) {
         err = nvs_set_u32(handle, "target", s_st.target_rpm);
-    }
-    if (err == ESP_OK) {
-        err = nvs_set_u32(handle, "min_rpm", s_st.min_rpm);
-    }
-    if (err == ESP_OK) {
-        err = nvs_set_u32(handle, "max_rpm", s_st.max_rpm);
     }
     if (err == ESP_OK) {
         err = nvs_set_u16(handle, "min_duty",
@@ -176,9 +317,9 @@ esp_err_t fan_ctrl_init(void)
         ESP_LOGW(TAG, "读取 NVS 配置失败(%s)，使用默认值", esp_err_to_name(err));
     }
 
-    ESP_LOGI(TAG, "配置: mode=%s duty=%.1f%% target=%" PRIu32 "rpm range=%" PRIu32 "~%" PRIu32 "rpm",
+    ESP_LOGI(TAG, "配置: mode=%s duty=%.1f%% target=%" PRIu32 "rpm points=%d (%" PRIu32 "~%" PRIu32 "rpm)",
              fan_mode_to_str(s_st.mode), s_st.manual_duty, s_st.target_rpm,
-             s_st.min_rpm, s_st.max_rpm);
+             s_point_cnt, pts_low_rpm(), pts_high_rpm());
     return ESP_OK;
 }
 
@@ -191,6 +332,13 @@ void fan_ctrl_set_mode(fan_mode_t mode)
     }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    /* 校准期间切换模式视为取消校准 */
+    if (s_cal_state != CAL_NONE) {
+        s_cal_state = CAL_NONE;
+        s_st.calibrating = false;
+        ESP_LOGW(TAG, "自动校准已取消");
+    }
 
     fan_mode_t old = s_st.mode;
     if (old != mode) {
@@ -245,42 +393,15 @@ void fan_ctrl_set_target_rpm(uint32_t rpm)
 {
     if (s_lock != NULL) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        if (rpm < s_st.min_rpm) {
-            rpm = s_st.min_rpm;
+        uint32_t lo = pts_low_rpm();
+        uint32_t hi = pts_high_rpm();
+        if (rpm < lo) {
+            rpm = lo;
         }
-        if (rpm > s_st.max_rpm) {
-            rpm = s_st.max_rpm;
+        if (rpm > hi) {
+            rpm = hi;
         }
         s_st.target_rpm = rpm;
-        xSemaphoreGive(s_lock);
-    }
-}
-
-void fan_ctrl_set_rpm_range(uint32_t min_rpm, uint32_t max_rpm)
-{
-    if (min_rpm < 100) {
-        min_rpm = 100;
-    }
-    if (min_rpm > 19900) {
-        min_rpm = 19900;
-    }
-    if (max_rpm > 20000) {
-        max_rpm = 20000;
-    }
-    if (max_rpm <= min_rpm) {
-        max_rpm = min_rpm + 100;
-    }
-
-    if (s_lock != NULL) {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        s_st.min_rpm = min_rpm;
-        s_st.max_rpm = max_rpm;
-        if (s_st.target_rpm < min_rpm) {
-            s_st.target_rpm = min_rpm;
-        }
-        if (s_st.target_rpm > max_rpm) {
-            s_st.target_rpm = max_rpm;
-        }
         xSemaphoreGive(s_lock);
     }
 }
@@ -293,6 +414,10 @@ void fan_ctrl_get_status(fan_status_t *out)
     if (s_lock != NULL) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         *out = s_st;
+        out->rpm_min = pts_low_rpm();
+        out->rpm_max = pts_high_rpm();
+        out->point_count = (uint16_t)s_point_cnt;
+        out->calibrating = (s_cal_state != CAL_NONE);
         xSemaphoreGive(s_lock);
     } else {
         memset(out, 0, sizeof(*out));
@@ -307,14 +432,21 @@ void fan_ctrl_reset_default(void)
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     set_defaults();
+    pts_set_default();
+    pts_clamp_target();
     s_integ = 0.0f;
     s_stall_ticks = 0;
     s_restart_fail = 0;
     s_protected = false;
     s_spinup_ticks = FAN_RESTART_SPINUP_MS / FAN_CTRL_PERIOD_MS;
+    if (s_cal_state != CAL_NONE) {
+        s_cal_state = CAL_NONE;
+        s_st.calibrating = false;
+    }
+    pts_save_locked();
     xSemaphoreGive(s_lock);
 
-    ESP_LOGI(TAG, "已恢复出厂默认参数");
+    ESP_LOGI(TAG, "已恢复出厂默认参数和默认点表");
 }
 
 const char *fan_mode_to_str(fan_mode_t mode)
@@ -342,41 +474,354 @@ const char *fan_state_to_str(fan_state_t state)
         return "running";
     case FAN_STATE_STALL:
         return "stall";
+    case FAN_STATE_CALIBRATING:
+        return "calibrating";
     default:
         return "unknown";
     }
 }
 
+/* ---------------- 校准点表对外接口 ---------------- */
+
+int fan_ctrl_get_point_count(void)
+{
+    int n = 0;
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        n = s_point_cnt;
+        xSemaphoreGive(s_lock);
+    }
+    return n;
+}
+
+bool fan_ctrl_get_point(int index, fan_point_t *out)
+{
+    bool ok = false;
+    if (out == NULL || s_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (index >= 0 && index < s_point_cnt) {
+        *out = s_points[index];
+        ok = true;
+    }
+    xSemaphoreGive(s_lock);
+    return ok;
+}
+
+esp_err_t fan_ctrl_add_point(float duty, uint32_t rpm)
+{
+    if (s_lock == NULL || rpm == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (duty < 0.0f) {
+        duty = 0.0f;
+    } else if (duty > 100.0f) {
+        duty = 100.0f;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    /* 转速相近的点视为同一工作点，更新其占空比 */
+    int diff;
+    for (int i = 0; i < s_point_cnt; i++) {
+        diff = (int)s_points[i].rpm - (int)rpm;
+        if (diff < 0) {
+            diff = -diff;
+        }
+        if (diff <= 5) {
+            s_points[i].duty = duty;
+            s_points[i].rpm = rpm;
+            pts_sort();
+            pts_clamp_target();
+            esp_err_t err = pts_save_locked() ? ESP_OK : ESP_FAIL;
+            xSemaphoreGive(s_lock);
+            return err;
+        }
+    }
+
+    if (s_point_cnt >= FAN_MAX_POINTS) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_points[s_point_cnt].duty = duty;
+    s_points[s_point_cnt].rpm = rpm;
+    s_point_cnt++;
+    pts_sort();
+    pts_clamp_target();
+    esp_err_t err = pts_save_locked() ? ESP_OK : ESP_FAIL;
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
+esp_err_t fan_ctrl_del_point(int index)
+{
+    if (s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (index < 0 || index >= s_point_cnt) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    for (int i = index; i < s_point_cnt - 1; i++) {
+        s_points[i] = s_points[i + 1];
+    }
+    s_point_cnt--;
+
+    if (s_point_cnt == 0) {
+        pts_set_default();
+    }
+    pts_clamp_target();
+
+    esp_err_t err = pts_save_locked() ? ESP_OK : ESP_FAIL;
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
+void fan_ctrl_reset_points(void)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    pts_set_default();
+    pts_clamp_target();
+    pts_save_locked();
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "点表已恢复出厂默认值");
+}
+
+void fan_ctrl_get_point_range(uint32_t *rpm_min, uint32_t *rpm_max)
+{
+    if (s_lock == NULL) {
+        if (rpm_min) *rpm_min = FAN_DEFAULT_MIN_RPM;
+        if (rpm_max) *rpm_max = FAN_DEFAULT_MAX_RPM;
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (rpm_min) *rpm_min = pts_low_rpm();
+    if (rpm_max) *rpm_max = pts_high_rpm();
+    xSemaphoreGive(s_lock);
+}
+
+/* ---------------- 自动校准 ---------------- */
+
+bool fan_ctrl_is_calibrating(void)
+{
+    bool running = false;
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        running = (s_cal_state != CAL_NONE);
+        xSemaphoreGive(s_lock);
+    }
+    return running;
+}
+
+/**
+ * @brief 设置第 index 个校准点对应的占空比（调用前需持有 s_lock）
+ */
+static void cal_set_point(int index)
+{
+    float duty = FAN_CAL_START_DUTY;
+    if (s_cal_total > 1) {
+        duty += (100.0f - FAN_CAL_START_DUTY) *
+                (float)index / (float)(s_cal_total - 1);
+    }
+    if (duty < s_st.min_duty) {
+        duty = s_st.min_duty;
+    }
+
+    s_cal_duty = duty;
+    s_st.duty = duty;
+    s_st.cal_done = (uint8_t)index;
+    fan_pwm_set_duty(duty);
+
+    s_cal_state = CAL_SETTLE;
+    s_cal_ticks = 0;
+
+    ESP_LOGI(TAG, "校准点 %d/%d: 占空比 %.1f%%", index + 1, s_cal_total, duty);
+}
+
+/**
+ * @brief 校准结束：过滤无效点、覆盖点表、保存并恢复原模式（调用前需持有 s_lock）
+ */
+static void cal_finish(void)
+{
+    fan_point_t valid[FAN_CAL_MAX_SAMPLES];
+    int n = 0;
+
+    for (int i = 0; i < s_cal_total; i++) {
+        if (s_cal_result[i].rpm >= FAN_STALL_RPM) {
+            valid[n++] = s_cal_result[i];
+        }
+    }
+
+    if (n >= 2) {
+        memcpy(s_points, valid, sizeof(fan_point_t) * (size_t)n);
+        s_point_cnt = n;
+        pts_sort();
+        pts_clamp_target();
+        if (pts_save_locked()) {
+            ESP_LOGI(TAG, "自动校准完成，共 %d 个有效点 (%" PRIu32 "~%" PRIu32 " rpm)",
+                     n, pts_low_rpm(), pts_high_rpm());
+        } else {
+            ESP_LOGE(TAG, "自动校准完成，但点表保存失败");
+        }
+    } else {
+        ESP_LOGE(TAG, "自动校准失败：有效点不足 %d 个，保留原有点表", 2);
+    }
+
+    s_cal_state = CAL_NONE;
+    s_st.calibrating = false;
+    s_st.mode = s_cal_prev_mode;
+    s_st.state = FAN_STATE_RUNNING;
+    s_integ = 0.0f;
+    s_spinup_ticks = 0;
+}
+
+/**
+ * @brief 校准状态机推进（调用前需持有 s_lock）
+ */
+static void cal_step(uint32_t rpm)
+{
+    s_st.state = FAN_STATE_CALIBRATING;
+
+    switch (s_cal_state) {
+    case CAL_SPINUP:
+        fan_pwm_set_duty(100.0f);
+        s_st.duty = 100.0f;
+        if (++s_cal_ticks >= FAN_CAL_SPINUP_MS / FAN_CTRL_PERIOD_MS) {
+            s_cal_ticks = 0;
+            s_cal_index = 0;
+            s_st.cal_done = 0;
+            cal_set_point(0);
+        }
+        break;
+
+    case CAL_SETTLE:
+        if (++s_cal_ticks >= FAN_CAL_SETTLE_MS / FAN_CTRL_PERIOD_MS) {
+            s_cal_state = CAL_SAMPLE;
+            s_cal_sample_cnt = 0;
+            s_cal_sum = 0;
+        }
+        break;
+
+    case CAL_SAMPLE:
+        s_cal_sum += rpm;
+        s_cal_sample_cnt++;
+        if (s_cal_sample_cnt >= FAN_CAL_SAMPLES_PER_POINT) {
+            uint32_t avg = s_cal_sum / (uint32_t)s_cal_sample_cnt;
+            s_cal_result[s_cal_index].duty = s_cal_duty;
+            s_cal_result[s_cal_index].rpm = avg;
+
+            ESP_LOGI(TAG, "校准点 %d/%d 完成: duty=%.1f%% rpm=%" PRIu32,
+                     s_cal_index + 1, s_cal_total, s_cal_duty, avg);
+
+            s_cal_index++;
+            s_st.cal_done = (uint8_t)s_cal_index;
+
+            if (s_cal_index >= s_cal_total) {
+                cal_finish();
+            } else {
+                cal_set_point(s_cal_index);
+            }
+        }
+        break;
+
+    case CAL_NONE:
+    default:
+        break;
+    }
+}
+
+esp_err_t fan_ctrl_start_calibration(int samples)
+{
+    if (s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (samples < FAN_CAL_MIN_SAMPLES) {
+        samples = FAN_CAL_MIN_SAMPLES;
+    } else if (samples > FAN_CAL_MAX_SAMPLES) {
+        samples = FAN_CAL_MAX_SAMPLES;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_cal_state != CAL_NONE) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    s_cal_prev_mode = s_st.mode;
+    s_cal_total = samples;
+    s_cal_index = 0;
+    s_cal_ticks = 0;
+    s_cal_sample_cnt = 0;
+    s_cal_sum = 0;
+    s_cal_state = CAL_SPINUP;
+    s_st.calibrating = true;
+    s_st.cal_total = (uint8_t)samples;
+    s_st.cal_done = 0;
+    s_spinup_ticks = 0;
+    s_stall_ticks = 0;
+    s_restart_fail = 0;
+    s_st.state = FAN_STATE_CALIBRATING;
+    s_st.duty = 100.0f;
+    fan_pwm_set_duty(100.0f);
+    xSemaphoreGive(s_lock);
+
+    ESP_LOGI(TAG, "开始自动校准: %d 个采样点，预计 %d 秒",
+             samples,
+             (FAN_CAL_SPINUP_MS + samples *
+              (FAN_CAL_SETTLE_MS + FAN_CAL_SAMPLES_PER_POINT * FAN_CTRL_PERIOD_MS)) / 1000);
+    return ESP_OK;
+}
+
+void fan_ctrl_cancel_calibration(void)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_cal_state != CAL_NONE) {
+        s_cal_state = CAL_NONE;
+        s_st.calibrating = false;
+        s_st.mode = s_cal_prev_mode;
+        s_integ = 0.0f;
+        s_spinup_ticks = FAN_RESTART_SPINUP_MS / FAN_CTRL_PERIOD_MS;
+        ESP_LOGW(TAG, "自动校准已取消");
+    }
+    xSemaphoreGive(s_lock);
+}
+
 /* ---------------- 闭环 PI ---------------- */
 
 /**
- * 闭环 PI 控制器
+ * @brief 闭环 PI 控制器
  *
- * 前馈项按 "占空比 ~ 转速" 的线性近似给出基础输出，PI 只负责修正模型误差，
- * 这样转速变化时不会因为纯积分而响应过慢。
+ * 前馈项由校准点表线性插值得到，PI 只负责修正残余误差，
+ * 因此转速变化时能快速接近工作点。
  */
 static float auto_pi(uint32_t rpm)
 {
     uint32_t target = s_st.target_rpm;
-    if (target < s_st.min_rpm) {
-        target = s_st.min_rpm;
+    uint32_t lo = pts_low_rpm();
+    uint32_t hi = pts_high_rpm();
+    if (target < lo) {
+        target = lo;
     }
-    if (target > s_st.max_rpm) {
-        target = s_st.max_rpm;
+    if (target > hi) {
+        target = hi;
     }
 
     float err = (float)target - (float)rpm;
     const float dt = (float)FAN_CTRL_PERIOD_MS / 1000.0f;
 
-    /* 前馈 */
-    float ff;
-    if (s_st.max_rpm > s_st.min_rpm) {
-        float ratio = (float)(target - s_st.min_rpm) /
-                      (float)(s_st.max_rpm - s_st.min_rpm);
-        ff = s_st.min_duty + ratio * (FAN_FF_MAX_DUTY - s_st.min_duty);
-    } else {
-        ff = FAN_FF_MAX_DUTY;
-    }
+    float ff = pts_feedforward_duty(target);
 
     /* 积分项（带限幅） */
     s_integ += FAN_PI_KI * err * dt;
@@ -415,6 +860,13 @@ static void ctrl_step(void)
 
     s_st.rpm = rpm;
     s_st.run_time_s = (uint32_t)((esp_timer_get_time() - s_boot_us) / 1000000LL);
+
+    /* 自动校准时由校准状态机接管输出 */
+    if (s_cal_state != CAL_NONE) {
+        cal_step(rpm);
+        xSemaphoreGive(s_lock);
+        return;
+    }
 
     /* 起转脉冲阶段：强制全速 */
     if (s_spinup_ticks > 0) {
@@ -491,10 +943,18 @@ static void log_status(void)
 {
     fan_status_t st;
     fan_ctrl_get_status(&st);
+
+    if (st.calibrating) {
+        ESP_LOGI(TAG, "校准中 %d/%d rpm=%" PRIu32 " duty=%.1f%%",
+                 st.cal_done, st.cal_total, st.rpm, st.duty);
+        return;
+    }
+
     ESP_LOGI(TAG, "mode=%s state=%s rpm=%" PRIu32 " target=%" PRIu32
-             " duty=%.1f%% pulses=%" PRIu32,
+             " duty=%.1f%% points=%u pulses=%" PRIu32,
              fan_mode_to_str(st.mode), fan_state_to_str(st.state),
-             st.rpm, st.target_rpm, st.duty, fan_tach_get_last_pulses());
+             st.rpm, st.target_rpm, st.duty, st.point_count,
+             fan_tach_get_last_pulses());
 }
 
 static void fan_ctrl_task(void *arg)
