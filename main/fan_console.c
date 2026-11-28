@@ -159,7 +159,8 @@ static int cmd_fan(int argc, char **argv)
         fan_status_t st;
         fan_ctrl_get_status(&st);
         fan_ctrl_set_rpm_range(rpm, st.max_rpm);
-        printf("转速下限已设为 %" PRIu32 " RPM\n", rpm);
+        fan_ctrl_get_status(&st);
+        printf("转速下限已设为 %" PRIu32 " RPM\n", st.min_rpm);
         return 0;
     }
 
@@ -172,7 +173,8 @@ static int cmd_fan(int argc, char **argv)
         fan_status_t st;
         fan_ctrl_get_status(&st);
         fan_ctrl_set_rpm_range(st.min_rpm, rpm);
-        printf("转速上限已设为 %" PRIu32 " RPM\n", rpm);
+        fan_ctrl_get_status(&st);
+        printf("转速上限已设为 %" PRIu32 " RPM\n", st.max_rpm);
         return 0;
     }
 
@@ -202,15 +204,25 @@ esp_err_t fan_console_start(void)
     repl_cfg.prompt = "fan>";
     repl_cfg.max_cmdline_length = 160;
 
-    esp_console_dev_uart_config_t uart_cfg = {
+    esp_console_repl_t *repl = NULL;
+    esp_err_t err;
+
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    /* ESP32-C3 原生 USB，日志与命令共用一根 USB 线 */
+    esp_console_dev_usb_serial_jtag_config_t dev_cfg = {};
+    err = esp_console_new_repl_usb_serial_jtag(&dev_cfg, &repl_cfg, &repl);
+#elif CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM
+    esp_console_dev_uart_config_t dev_cfg = {
         .channel     = CONFIG_ESP_CONSOLE_UART_NUM,
         .baud_rate   = CONFIG_ESP_CONSOLE_UART_BAUDRATE,
         .tx_gpio_num = -1,
         .rx_gpio_num = -1,
     };
+    err = esp_console_new_repl_uart(&dev_cfg, &repl_cfg, &repl);
+#else
+#error "控制台需要 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG 或 CONFIG_ESP_CONSOLE_UART_DEFAULT"
+#endif
 
-    esp_console_repl_t *repl = NULL;
-    esp_err_t err = esp_console_new_repl_uart(&uart_cfg, &repl_cfg, &repl);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "创建串口控制台失败: %s", esp_err_to_name(err));
         return err;

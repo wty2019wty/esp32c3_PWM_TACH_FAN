@@ -97,11 +97,23 @@ esp_err_t fan_ctrl_load(void)
         s_st.min_rpm = FAN_DEFAULT_MIN_RPM;
         s_st.max_rpm = FAN_DEFAULT_MAX_RPM;
     }
+    if (s_st.min_rpm < 100) {
+        s_st.min_rpm = 100;
+    }
+    if (s_st.max_rpm > 20000) {
+        s_st.max_rpm = 20000;
+    }
     if (s_st.target_rpm < s_st.min_rpm) {
         s_st.target_rpm = s_st.min_rpm;
     }
     if (s_st.target_rpm > s_st.max_rpm) {
         s_st.target_rpm = s_st.max_rpm;
+    }
+    if (s_st.manual_duty < 0.0f || s_st.manual_duty > 100.0f) {
+        s_st.manual_duty = FAN_DEFAULT_DUTY_PCT;
+    }
+    if (s_st.min_duty < 0.0f || s_st.min_duty > 100.0f) {
+        s_st.min_duty = FAN_DEFAULT_MIN_DUTY;
     }
 
     return ESP_OK;
@@ -246,6 +258,9 @@ void fan_ctrl_set_rpm_range(uint32_t min_rpm, uint32_t max_rpm)
 {
     if (min_rpm < 100) {
         min_rpm = 100;
+    }
+    if (min_rpm > 19900) {
+        min_rpm = 19900;
     }
     if (max_rpm > 20000) {
         max_rpm = 20000;

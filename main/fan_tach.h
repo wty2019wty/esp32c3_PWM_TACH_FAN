@@ -1,6 +1,6 @@
 /**
  * @file fan_tach.h
- * @brief 4 线风扇 TACH 转速反馈采集（PCNT 硬件计数）
+ * @brief 4 线风扇 TACH 转速反馈采集（GPIO 中断计数）
  */
 #pragma once
 
@@ -14,8 +14,7 @@ extern "C" {
 /**
  * @brief 初始化 TACH 采集
  *
- * 配置 GPIO2 为上拉输入，使用 PCNT 单元 0 / 通道 0 对下降沿计数，
- * 并开启 1us 毛刺滤波。
+ * 配置 GPIO2 为上拉输入，注册下降沿中断统计脉冲，并维护滑动窗口换算转速。
  *
  * @return ESP_OK 成功，其它为失败
  */
