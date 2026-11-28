@@ -34,14 +34,12 @@
 
 ## 编译与烧录
 
-开发环境为 ESP-IDF v6.1，路径 `D:\esp\v6.1\esp-idf`。
-
 ```powershell
 # 激活 ESP-IDF 环境
 . D:\esp\v6.1\esp-idf\export.ps1
 
 # 进入工程目录
-cd G:\esp32s3\esp32c3_PWM_TACH_FAN
+cd esp32c3_PWM_TACH_FAN
 
 # 首次编译：设置目标芯片
 idf.py set-target esp32c3
