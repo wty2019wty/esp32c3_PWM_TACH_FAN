@@ -7,6 +7,7 @@
  *   fan mode [off|manual|auto]    查看/切换控制模式
  *   fan duty <0-100>              设置手动占空比并切到 manual
  *   fan rpm <target>              设置闭环目标转速并切到 auto
+ *   fan pid [kp ki kd]            查看/设置闭环 PID 增益
  *   fan cal [n]                   自动校准（n 为采样点数，默认 5）
  *   fan point list                列出校准点
  *   fan point add <duty> <rpm>    手动添加校准点
@@ -43,6 +44,7 @@ static void print_help(void)
     printf("  fan mode off|manual|auto   切换控制模式\n");
     printf("  fan duty <0-100>           设置手动占空比(%%)\n");
     printf("  fan rpm <target>           设置闭环目标转速(RPM)\n");
+    printf("  fan pid [kp ki kd]         查看/设置闭环 PID 增益\n");
     printf("  fan cal [n]                自动校准, n=采样点数(默认%d, %d~%d)\n",
            FAN_CAL_DEFAULT_SAMPLES, FAN_CAL_MIN_SAMPLES, FAN_CAL_MAX_SAMPLES);
     printf("  fan point list             查看校准点表\n");
@@ -113,6 +115,9 @@ static void print_status(void)
     }
     printf(" restarts    : %" PRIu32 "\n", st.restart_count);
     printf(" uptime      : %" PRIu32 " s\n", st.run_time_s);
+    float kp, ki, kd;
+    fan_ctrl_get_pid(&kp, &ki, &kd);
+    printf(" pid         : kp=%.4f ki=%.4f kd=%.4f\n", kp, ki, kd);
     printf(" tach pulses : %" PRIu32 " / period\n", fan_tach_get_last_pulses());
     printf("-----------------------------------------\n");
 }
@@ -154,19 +159,22 @@ static int cmd_fan(int argc, char **argv)
         /* 单行 JSON，供 Web Serial 等外部程序解析 */
         fan_status_t st;
         fan_ctrl_get_status(&st);
+        float kp, ki, kd;
+        fan_ctrl_get_pid(&kp, &ki, &kd);
 
         char buf[1536];
         int len = snprintf(buf, sizeof(buf),
             "{\"mode\":\"%s\",\"state\":\"%s\",\"rpm\":%" PRIu32 ",\"target\":%" PRIu32
             ",\"duty\":%.1f,\"manual\":%.1f,\"min_duty\":%.1f,\"pmin\":%" PRIu32
             ",\"pmax\":%" PRIu32 ",\"points\":%u,\"cal\":%s,\"cal_done\":%u,"
-            "\"cal_total\":%u,\"restarts\":%" PRIu32 ",\"uptime\":%" PRIu32 ",\"plist\":[",
+            "\"cal_total\":%u,\"restarts\":%" PRIu32 ",\"uptime\":%" PRIu32
+            ",\"kp\":%.4f,\"ki\":%.4f,\"kd\":%.4f,\"plist\":[",
             fan_mode_to_str(st.mode), fan_state_to_str(st.state),
             st.rpm, st.target_rpm, st.duty, st.manual_duty, st.min_duty,
             st.rpm_min, st.rpm_max, (unsigned)st.point_count,
             st.calibrating ? "true" : "false",
             (unsigned)st.cal_done, (unsigned)st.cal_total,
-            st.restart_count, st.run_time_s);
+            st.restart_count, st.run_time_s, kp, ki, kd);
 
         if (len < 0) {
             len = 0;
@@ -248,6 +256,28 @@ static int cmd_fan(int argc, char **argv)
         fan_status_t st;
         fan_ctrl_get_status(&st);
         printf("闭环目标转速已设为 %" PRIu32 " RPM\n", st.target_rpm);
+        return 0;
+    }
+
+    if (strcmp(sub, "pid") == 0) {
+        float kp, ki, kd;
+        if (argc < 3) {
+            fan_ctrl_get_pid(&kp, &ki, &kd);
+            printf("闭环 PID 增益: kp=%.4f ki=%.4f kd=%.4f\n", kp, ki, kd);
+            return 0;
+        }
+        if (argc < 5 ||
+            !parse_float_arg(argv[2], &kp) ||
+            !parse_float_arg(argv[3], &ki) ||
+            !parse_float_arg(argv[4], &kd) ||
+            kp < 0.0f || ki < 0.0f || kd < 0.0f) {
+            printf("用法: fan pid [kp ki kd] (增益 >= 0)\n");
+            return 1;
+        }
+        fan_ctrl_set_pid(kp, ki, kd);
+        fan_ctrl_get_pid(&kp, &ki, &kd);
+        printf("闭环 PID 增益已设置: kp=%.4f ki=%.4f kd=%.4f (fan save 持久化)\n",
+               kp, ki, kd);
         return 0;
     }
 
@@ -386,7 +416,7 @@ esp_err_t fan_console_start(void)
 
     const esp_console_cmd_t fan_cmd = {
         .command = "fan",
-        .help    = "风扇控制命令 (status/mode/duty/rpm/cal/point/save/reset)",
+        .help    = "风扇控制命令 (status/json/mode/duty/rpm/pid/cal/point/save/reset)",
         .hint    = NULL,
         .func    = &cmd_fan,
     };

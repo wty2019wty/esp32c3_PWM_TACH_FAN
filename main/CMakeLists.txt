@@ -4,6 +4,7 @@ idf_component_register(
          "fan_tach.c"
          "fan_ctrl.c"
          "fan_console.c"
+         "pid.c"
     INCLUDE_DIRS "."
     PRIV_REQUIRES
         esp_driver_gpio

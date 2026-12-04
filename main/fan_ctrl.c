@@ -1,11 +1,11 @@
 /**
  * @file fan_ctrl.c
- * @brief 风扇控制任务：模式调度、基于校准点表的闭环 PI、自动校准、停转保护
+ * @brief 风扇控制任务：模式调度、基于校准点表的闭环 PID、自动校准、停转保护
  *
  * 控制流程（周期 FAN_CTRL_PERIOD_MS）：
  *   1. 采样 TACH 得到实测转速；
  *   2. 若正在自动校准，推进校准状态机；
- *   3. 否则按当前模式计算目标占空比（关断 / 手动 / 闭环 PI）；
+ *   3. 否则按当前模式计算目标占空比（关断 / 手动 / 闭环 PID）；
  *   4. 做停转检测，必要时触发全速重启；
  *   5. 写入 PWM。
  */
@@ -14,6 +14,7 @@
 #include "fan_cfg.h"
 #include "fan_pwm.h"
 #include "fan_tach.h"
+#include "pid.h"
 
 #include <string.h>
 #include <inttypes.h>
@@ -61,7 +62,11 @@ static SemaphoreHandle_t s_lock = NULL;
 static TaskHandle_t      s_task = NULL;
 
 /* 控制器内部运行变量 */
-static float    s_integ = 0.0f;
+static PID_Handle_t s_pid;                /* 自动模式闭环 PID（点表前馈 + PID 修正） */
+static PID_Handle_t s_cal_pid;            /* 校准过程闭环 PID */
+static float    s_pid_kp = FAN_PID_KP;    /* 可在线调整的闭环 PID 增益（NVS 持久化） */
+static float    s_pid_ki = FAN_PID_KI;
+static float    s_pid_kd = FAN_PID_KD;
 static int      s_spinup_ticks = 0;
 static int      s_stall_ticks = 0;
 static int      s_run_ok_ticks = 0;   /* 重启后转速连续正常的周期数，用于确认恢复 */
@@ -84,7 +89,6 @@ static uint32_t     s_cal_sum = 0;
 static float        s_cal_duty_sum = 0.0f;
 static uint32_t     s_cal_target = 0;      /* 校准闭环目标转速 */
 static float        s_cal_duty_base = 0.0f; /* 该点开环基准占空比 */
-static float        s_cal_integ = 0.0f;     /* 校准闭环积分 */
 static float        s_cal_duty = 0.0f;
 static int          s_cal_stall_ticks = 0;  /* 校准堵转保护计数 */
 static fan_mode_t   s_cal_prev_mode = FAN_MODE_MANUAL;
@@ -239,6 +243,22 @@ static void pts_load(void)
 
 /* ---------------- 参数默认值 / 持久化 ---------------- */
 
+/**
+ * @brief 用当前增益（重新）初始化两个 PID 控制器（调用前需持有 s_lock 或处于初始化阶段）
+ *
+ * 重新初始化会复位积分/微分状态，因此调参后从零开始累加，避免旧积分残留。
+ */
+static void pid_apply_gains(void)
+{
+    PID_Init(&s_pid, s_pid_kp, s_pid_ki, s_pid_kd,
+             FAN_PID_OUT_LIMIT, FAN_PID_INTEG_MAX, FAN_PID_D_ALPHA);
+    s_pid.pErrLimit = FAN_PID_ERR_MAX;
+
+    PID_Init(&s_cal_pid, FAN_CAL_PID_KP, FAN_CAL_PID_KI, FAN_CAL_PID_KD,
+             FAN_PID_OUT_LIMIT, FAN_CAL_PID_INTEG_MAX, FAN_CAL_PID_D_ALPHA);
+    s_cal_pid.pErrLimit = FAN_CAL_PID_ERR_MAX;
+}
+
 static void set_defaults(void)
 {
     memset(&s_st, 0, sizeof(s_st));
@@ -280,6 +300,20 @@ esp_err_t fan_ctrl_load(void)
         s_st.min_duty = (float)u16 / 10.0f;
     }
 
+    /* 闭环 PID 增益（float[3] = kp/ki/kd） */
+    float gains[3];
+    size_t gains_size = sizeof(gains);
+    if (nvs_get_blob(handle, "pid_gains", gains, &gains_size) == ESP_OK &&
+        gains_size == sizeof(gains) &&
+        isfinite(gains[0]) && isfinite(gains[1]) && isfinite(gains[2]) &&
+        gains[0] >= 0.0f && gains[0] <= 100.0f &&
+        gains[1] >= 0.0f && gains[1] <= 100.0f &&
+        gains[2] >= 0.0f && gains[2] <= 100.0f) {
+        s_pid_kp = gains[0];
+        s_pid_ki = gains[1];
+        s_pid_kd = gains[2];
+    }
+
     nvs_close(handle);
 
     pts_load();
@@ -317,6 +351,10 @@ esp_err_t fan_ctrl_save(void)
         err = nvs_set_u16(handle, "min_duty",
                           (uint16_t)(s_st.min_duty * 10.0f + 0.5f));
     }
+    if (err == ESP_OK) {
+        float gains[3] = { s_pid_kp, s_pid_ki, s_pid_kd };
+        err = nvs_set_blob(handle, "pid_gains", gains, sizeof(gains));
+    }
     xSemaphoreGive(s_lock);
 
     if (err == ESP_OK) {
@@ -346,9 +384,12 @@ esp_err_t fan_ctrl_init(void)
         ESP_LOGW(TAG, "读取 NVS 配置失败(%s)，使用默认值", esp_err_to_name(err));
     }
 
+    pid_apply_gains();
+
     ESP_LOGI(TAG, "配置: mode=%s duty=%.1f%% target=%" PRIu32 "rpm points=%d (%" PRIu32 "~%" PRIu32 "rpm)",
              fan_mode_to_str(s_st.mode), s_st.manual_duty, s_st.target_rpm,
              s_point_cnt, pts_low_rpm(), pts_high_rpm());
+    ESP_LOGI(TAG, "闭环 PID: kp=%.4f ki=%.4f kd=%.4f", s_pid_kp, s_pid_ki, s_pid_kd);
     return ESP_OK;
 }
 
@@ -373,8 +414,14 @@ static void set_mode_locked(fan_mode_t mode)
         s_stall_ticks = 0;
         s_run_ok_ticks = 0;
         s_restart_fail = 0;
-        s_integ = 0.0f;
+        PID_Reset(&s_pid);
         s_protected = false;
+
+        /* 从 manual 切到 auto 时预置积分器为「当前占空比 - 前馈」，实现无扰切换 */
+        if (old == FAN_MODE_MANUAL && mode == FAN_MODE_AUTO) {
+            PID_SetIntegrator(&s_pid,
+                              s_st.manual_duty - pts_feedforward_duty(s_st.target_rpm));
+        }
 
         /* 从停机状态恢复时补一次全速起转脉冲 */
         if (old == FAN_MODE_OFF && mode != FAN_MODE_OFF) {
@@ -491,6 +538,41 @@ void fan_ctrl_set_auto_target(uint32_t rpm)
     xSemaphoreGive(s_lock);
 }
 
+void fan_ctrl_get_pid(float *kp, float *ki, float *kd)
+{
+    if (s_lock == NULL) {
+        if (kp) *kp = FAN_PID_KP;
+        if (ki) *ki = FAN_PID_KI;
+        if (kd) *kd = FAN_PID_KD;
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (kp) *kp = s_pid_kp;
+    if (ki) *ki = s_pid_ki;
+    if (kd) *kd = s_pid_kd;
+    xSemaphoreGive(s_lock);
+}
+
+void fan_ctrl_set_pid(float kp, float ki, float kd)
+{
+    /* NaN/Inf 或负增益无意义，直接忽略 */
+    if (!isfinite(kp) || !isfinite(ki) || !isfinite(kd) ||
+        kp < 0.0f || ki < 0.0f || kd < 0.0f ||
+        kp > 100.0f || ki > 100.0f || kd > 100.0f) {
+        return;
+    }
+    if (s_lock == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_pid_kp = kp;
+    s_pid_ki = ki;
+    s_pid_kd = kd;
+    pid_apply_gains();   /* 重新初始化会复位积分/微分状态 */
+    xSemaphoreGive(s_lock);
+}
+
 void fan_ctrl_get_status(fan_status_t *out)
 {
     if (out == NULL) {
@@ -527,7 +609,12 @@ void fan_ctrl_reset_default(void)
 
     pts_set_default();
     pts_clamp_target();
-    s_integ = 0.0f;
+    s_pid_kp = FAN_PID_KP;
+    s_pid_ki = FAN_PID_KI;
+    s_pid_kd = FAN_PID_KD;
+    pid_apply_gains();
+    PID_Reset(&s_pid);
+    PID_Reset(&s_cal_pid);
     s_stall_ticks = 0;
     s_run_ok_ticks = 0;
     s_restart_fail = 0;
@@ -752,7 +839,7 @@ static void cal_set_point(int index)
 
     s_cal_duty = duty;
     s_cal_duty_base = duty;
-    s_cal_integ = 0.0f;
+    PID_Reset(&s_cal_pid);
     s_st.duty = duty;
     s_st.cal_done = (uint8_t)index;
     fan_pwm_set_duty(duty);
@@ -771,36 +858,19 @@ static void cal_set_point(int index)
 }
 
 /**
- * @brief 校准专用的闭环 PI
+ * @brief 校准专用的闭环 PID
  *
  * 围绕该点的开环占空比做小幅修正，把转速稳定在开环测得的转速上。
  * 与正常闭环不同，这里不加前馈、目标也不做点表钳位，避免旧点表干扰。
  */
-static float cal_pi(uint32_t rpm, float dt)
+static float cal_pid(uint32_t rpm)
 {
-    float err = (float)s_cal_target - (float)rpm;
+    const float dt = (float)FAN_CTRL_PERIOD_MS / 1000.0f;
 
-    float err_p = err;
-    if (err_p > FAN_CAL_PI_ERR_MAX) {
-        err_p = FAN_CAL_PI_ERR_MAX;
-    } else if (err_p < -FAN_CAL_PI_ERR_MAX) {
-        err_p = -FAN_CAL_PI_ERR_MAX;
-    }
-
-    s_cal_integ += FAN_CAL_PI_KI * err * dt;
-    if (s_cal_integ > FAN_CAL_PI_INTEG_MAX) {
-        s_cal_integ = FAN_CAL_PI_INTEG_MAX;
-    } else if (s_cal_integ < -FAN_CAL_PI_INTEG_MAX) {
-        s_cal_integ = -FAN_CAL_PI_INTEG_MAX;
-    }
-
-    float out = s_cal_duty_base + FAN_CAL_PI_KP * err_p + s_cal_integ;
-    if (out > 100.0f) {
-        out = 100.0f;
-    } else if (out < s_st.min_duty) {
-        out = s_st.min_duty;
-    }
-    return out;
+    /* 修正量限幅随开环基准动态调整，整体输出始终落在 [min_duty, 100] */
+    PID_SetOutputLimits(&s_cal_pid,
+                        s_st.min_duty - s_cal_duty_base, 100.0f - s_cal_duty_base);
+    return s_cal_duty_base + PID_Update(&s_cal_pid, (float)s_cal_target, (float)rpm, dt);
 }
 
 /**
@@ -819,7 +889,8 @@ static void cal_abort(const char *reason, uint32_t rpm)
     s_st.state = FAN_STATE_STALL;
     s_st.duty = 0.0f;
     s_protected = true;
-    s_integ = 0.0f;
+    PID_Reset(&s_pid);
+    PID_Reset(&s_cal_pid);
     s_spinup_ticks = 0;
     s_stall_ticks = 0;
     s_run_ok_ticks = 0;
@@ -861,7 +932,8 @@ static void cal_finish(void)
     s_st.calibrating = false;
     s_st.mode = s_cal_prev_mode;
     s_st.state = FAN_STATE_RUNNING;
-    s_integ = 0.0f;
+    PID_Reset(&s_pid);
+    PID_Reset(&s_cal_pid);
     s_spinup_ticks = 0;
 }
 
@@ -875,7 +947,6 @@ static void cal_finish(void)
  */
 static void cal_step(uint32_t rpm)
 {
-    const float dt = (float)FAN_CTRL_PERIOD_MS / 1000.0f;
     float out;
 
     /*
@@ -920,7 +991,7 @@ static void cal_step(uint32_t rpm)
         if (++s_cal_ticks >= s_cal_settle_need) {
             /* 开环稳定结束：以当前实测转速作为闭环目标 */
             s_cal_target = rpm;
-            s_cal_integ = 0.0f;
+            PID_Reset(&s_cal_pid);
             s_cal_ticks = 0;
 
             if (s_cal_target < FAN_STALL_RPM) {
@@ -940,7 +1011,7 @@ static void cal_step(uint32_t rpm)
         break;
 
     case CAL_CLOSED:
-        out = cal_pi(rpm, dt);
+        out = cal_pid(rpm);
         s_st.duty = out;
         fan_pwm_set_duty(out);
         if (++s_cal_ticks >= FAN_CAL_CLOSED_SETTLE_MS / FAN_CTRL_PERIOD_MS) {
@@ -953,7 +1024,7 @@ static void cal_step(uint32_t rpm)
         break;
 
     case CAL_SAMPLE:
-        out = cal_pi(rpm, dt);
+        out = cal_pid(rpm);
         s_st.duty = out;
         fan_pwm_set_duty(out);
 
@@ -1015,7 +1086,7 @@ esp_err_t fan_ctrl_start_calibration(int samples)
     s_cal_duty_sum = 0.0f;
     s_cal_target = 0;
     s_cal_duty_base = 0.0f;
-    s_cal_integ = 0.0f;
+    PID_Reset(&s_cal_pid);
     s_cal_stall_ticks = 0;
     s_cal_state = CAL_SPINUP;
     s_st.calibrating = true;
@@ -1053,22 +1124,26 @@ void fan_ctrl_cancel_calibration(void)
         s_st.calibrating = false;
         s_st.mode = s_cal_prev_mode;
         s_st.state = FAN_STATE_RUNNING;
-        s_integ = 0.0f;
+        PID_Reset(&s_pid);
+        PID_Reset(&s_cal_pid);
         s_spinup_ticks = FAN_RESTART_SPINUP_MS / FAN_CTRL_PERIOD_MS;
         ESP_LOGW(TAG, "自动校准已取消");
     }
     xSemaphoreGive(s_lock);
 }
 
-/* ---------------- 闭环 PI ---------------- */
+/* ---------------- 闭环 PID ---------------- */
 
 /**
- * @brief 闭环 PI 控制器
+ * @brief 闭环 PID 控制器（点表前馈 + PID 修正）
  *
- * 前馈项由校准点表线性插值得到，PI 只负责修正残余误差，
- * 因此转速变化时能快速接近工作点。
+ * 前馈项由校准点表线性插值得到，PID 只负责修正残余误差，因此转速变化时
+ * 能快速接近工作点：
+ *   - 微分作用于测量值并做低通滤波，设定值突变不产生微分冲击；
+ *   - 修正量输出限幅按前馈动态调整，整体输出始终落在 [min_duty, 100]；
+ *   - 积分限幅 + 输出饱和时的条件积分回退，双重抗饱和。
  */
-static float auto_pi(uint32_t rpm)
+static float auto_pid(uint32_t rpm)
 {
     uint32_t target = s_st.target_rpm;
     uint32_t lo = pts_low_rpm();
@@ -1080,43 +1155,12 @@ static float auto_pi(uint32_t rpm)
         target = hi;
     }
 
-    float err = (float)target - (float)rpm;
+    float ff = pts_feedforward_duty(target);
     const float dt = (float)FAN_CTRL_PERIOD_MS / 1000.0f;
 
-    float ff = pts_feedforward_duty(target);
-
-    /* 比例项误差限幅：风扇惯性大，误差大时输出不应猛打 */
-    float err_p = err;
-    if (err_p > FAN_PI_ERR_MAX) {
-        err_p = FAN_PI_ERR_MAX;
-    } else if (err_p < -FAN_PI_ERR_MAX) {
-        err_p = -FAN_PI_ERR_MAX;
-    }
-
-    /* 积分项（带限幅） */
-    s_integ += FAN_PI_KI * err * dt;
-    if (s_integ > FAN_PI_INTEG_MAX) {
-        s_integ = FAN_PI_INTEG_MAX;
-    } else if (s_integ < -FAN_PI_INTEG_MAX) {
-        s_integ = -FAN_PI_INTEG_MAX;
-    }
-
-    float out = ff + FAN_PI_KP * err_p + s_integ;
-
-    /* 输出限幅 + 抗积分饱和 */
-    if (out > 100.0f) {
-        out = 100.0f;
-        if (err > 0.0f) {
-            s_integ -= FAN_PI_KI * err * dt;
-        }
-    } else if (out < s_st.min_duty) {
-        out = s_st.min_duty;
-        if (err < 0.0f) {
-            s_integ -= FAN_PI_KI * err * dt;
-        }
-    }
-
-    return out;
+    /* 修正量限幅随前馈动态调整：输出 = 前馈 + 修正量，整体被限制在 [min_duty, 100] */
+    PID_SetOutputLimits(&s_pid, s_st.min_duty - ff, 100.0f - ff);
+    return ff + PID_Update(&s_pid, (float)target, (float)rpm, dt);
 }
 
 /* ---------------- 控制主循环 ---------------- */
@@ -1144,10 +1188,10 @@ static void ctrl_step(void)
         s_st.duty = 100.0f;
         s_st.state = FAN_STATE_SPINUP;
         /*
-         * 起转结束时由前馈接管稳态，积分项清零即可实现无扰切换。
+         * 起转结束时由前馈接管稳态，PID 状态清零即可实现无扰切换。
          * 这里若把积分写成 100，会在切入闭环后造成明显的满速冲高。
          */
-        s_integ = 0.0f;
+        PID_Reset(&s_pid);
         s_run_ok_ticks = 0;
         fan_pwm_set_duty(s_st.duty);
         xSemaphoreGive(s_lock);
@@ -1158,19 +1202,24 @@ static void ctrl_step(void)
     case FAN_MODE_OFF:
         out = 0.0f;
         s_st.state = s_protected ? FAN_STATE_STALL : FAN_STATE_IDLE;
-        s_integ = 0.0f;
+        PID_Reset(&s_pid);
         s_stall_ticks = 0;
         break;
 
     case FAN_MODE_MANUAL:
         out = s_st.manual_duty;
         s_st.state = FAN_STATE_RUNNING;
-        s_integ = out;
+        /*
+         * 持续把积分器预置为「当前占空比 - 前馈」，与 set_mode_locked 的
+         * 预置配合，保证 manual -> auto 切换无扰。
+         */
+        PID_SetIntegrator(&s_pid,
+                          out - pts_feedforward_duty(s_st.target_rpm));
         break;
 
     case FAN_MODE_AUTO:
     default:
-        out = auto_pi(rpm);
+        out = auto_pid(rpm);
         s_st.state = FAN_STATE_RUNNING;
         break;
     }

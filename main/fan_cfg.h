@@ -22,6 +22,12 @@
 #define FAN_TACH_PULSES_PER_REV      2
 /** 毛刺滤波宽度（纳秒），ISR 内过滤间隔小于该值的重复脉冲 */
 #define FAN_TACH_GLITCH_NS           1000
+/**
+ * 周期法允许的最大脉冲间隔（微秒）。
+ * 超过该间隔（风扇接近停转）时丢弃该间隔并重新开始周期测量，
+ * 避免一次超长间隔把平均脉冲周期拉偏。1 秒约合 30 RPM，低于停转阈值。
+ */
+#define FAN_TACH_MAX_PERIOD_US       1000000
 
 /* ===================== 输入范围保护 ===================== */
 /** 允许输入的最大转速（RPM），防止异常值进入点表/闭环 */
@@ -30,7 +36,7 @@
 /* ===================== 控制循环 ===================== */
 /** 控制周期（毫秒） */
 #define FAN_CTRL_PERIOD_MS           250
-/** 测速滑动窗口内的采样槽数量（4 x 250ms = 1 秒窗口） */
+/** 测速回退用滑动窗口的采样槽数量（4 x 250ms = 1 秒窗口，周期法不可用时使用） */
 #define FAN_TACH_WINDOW_SLOTS        4
 
 /** 上电启动时全速运行时长（毫秒），确保风扇可靠起转 */
@@ -73,11 +79,13 @@
 #define FAN_CAL_SAMPLES_PER_POINT    4
 /** 开环建立工作点后，启用闭环稳定的时长（毫秒） */
 #define FAN_CAL_CLOSED_SETTLE_MS     2000
-/** 校准闭环 PI 参数：围绕开环工作点做小幅修正 */
-#define FAN_CAL_PI_KP                0.02f
-#define FAN_CAL_PI_KI                0.01f
-#define FAN_CAL_PI_ERR_MAX           300.0f
-#define FAN_CAL_PI_INTEG_MAX         15.0f
+/** 校准闭环 PID 参数：围绕开环工作点做小幅修正 */
+#define FAN_CAL_PID_KP               0.02f
+#define FAN_CAL_PID_KI               0.01f
+#define FAN_CAL_PID_KD               0.0f     /* 校准在稳态采样求平均，微分只放大噪声，置 0 */
+#define FAN_CAL_PID_ERR_MAX          300.0f   /* 比例项误差限幅（RPM） */
+#define FAN_CAL_PID_INTEG_MAX        15.0f    /* 积分限幅（%） */
+#define FAN_CAL_PID_D_ALPHA          0.5f     /* 微分低通系数（0..1） */
 /** 自动校准扫描的起始占空比（%），终点固定为 100% */
 #define FAN_CAL_START_DUTY           20.0f
 /** 校准堵转保护：当前点占空比高于该值却持续无转速时判定堵转并中止校准 */
@@ -85,12 +93,15 @@
 /** 校准堵转判定时长（控制周期数，32 x 250ms = 8 秒） */
 #define FAN_CAL_STALL_TICKS          32
 
-/* ===================== 闭环 PI 参数 ===================== */
-#define FAN_PI_KP                    0.03f    /* 比例系数（%/RPM） */
-#define FAN_PI_KI                    0.02f    /* 积分系数（%/(RPM*s)） */
-#define FAN_PI_INTEG_MAX             40.0f    /* 积分限幅（%） */
-#define FAN_PI_ERR_MAX               400.0f   /* 比例项误差限幅（RPM），避免大误差时输出猛打 */
-#define FAN_FF_MAX_DUTY              95.0f    /* 点表为空时的前馈兜底（防御性，正常不可达） */
+/* ===================== 闭环 PID 参数 ===================== */
+#define FAN_PID_KP                    0.03f    /* 比例系数（%/RPM） */
+#define FAN_PID_KI                    0.02f    /* 积分系数（%/(RPM*s)） */
+#define FAN_PID_KD                    0.005f   /* 微分系数（%/(RPM/s)），作用于测量值并做低通滤波 */
+#define FAN_PID_INTEG_MAX             40.0f    /* 积分限幅（%） */
+#define FAN_PID_ERR_MAX               400.0f   /* 比例项误差限幅（RPM），避免大误差时输出猛打；0 = 不限幅 */
+#define FAN_PID_D_ALPHA               0.5f     /* 微分低通系数（0..1），1 表示不滤波 */
+#define FAN_PID_OUT_LIMIT             100.0f   /* 修正量初始限幅（%），运行时每周期按前馈动态覆盖 */
+#define FAN_FF_MAX_DUTY               95.0f    /* 点表为空时的前馈兜底（防御性，正常不可达） */
 
 /* ===================== 停转检测 ===================== */
 /** 低于该转速视为停转（RPM） */

@@ -1,6 +1,6 @@
 /**
  * @file fan_ctrl.h
- * @brief 风扇控制逻辑：开环占空比 / 基于校准点表的闭环 PI / 自动校准 / 停转保护
+ * @brief 风扇控制逻辑：开环占空比 / 基于校准点表的闭环 PID / 自动校准 / 停转保护
  */
 #pragma once
 
@@ -84,6 +84,17 @@ void fan_ctrl_set_target_rpm(uint32_t rpm);
 
 /** @brief 同时设置闭环目标转速并切换到 auto 模式（原子操作，避免中间态） */
 void fan_ctrl_set_auto_target(uint32_t rpm);
+
+/** @brief 获取闭环 PID 增益（输出参数可为 NULL） */
+void fan_ctrl_get_pid(float *kp, float *ki, float *kd);
+
+/**
+ * @brief 设置闭环 PID 增益并立即生效（会复位积分/微分状态）
+ *
+ * 参数必须为有限非负值（0 ~ 100），非法值被忽略。
+ * 持久化需另行调用 fan_ctrl_save()。
+ */
+void fan_ctrl_set_pid(float kp, float ki, float kd);
 
 /** @brief 获取状态快照（线程安全） */
 void fan_ctrl_get_status(fan_status_t *out);
