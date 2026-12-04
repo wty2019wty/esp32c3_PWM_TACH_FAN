@@ -340,6 +340,21 @@
   </section>
 
   <section class="card">
+    <h2>闭环 PID 调参</h2>
+    <div class="row">
+      <input type="number" id="pidKp" min="0" max="100" step="0.001" placeholder="kp" title="比例系数（%/RPM）" data-need-conn />
+      <input type="number" id="pidKi" min="0" max="100" step="0.001" placeholder="ki" title="积分系数（%/(RPM·s)）" data-need-conn />
+      <input type="number" id="pidKd" min="0" max="100" step="0.001" placeholder="kd" title="微分系数（%/(RPM/s)）" data-need-conn />
+    </div>
+    <div class="row">
+      <button id="applyPid" class="primary" data-need-conn>应用 PID</button>
+    </div>
+    <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
+      微分作用于测量值并做低通滤波，设定值突变无微分冲击。修改后立即生效，点击「保存配置」持久化。
+    </p>
+  </section>
+
+  <section class="card">
     <h2>自动校准</h2>
     <div class="row">
       <input type="number" id="calSamples" min="2" max="10" step="1" value="5" style="flex:0 0 90px" data-need-conn />
@@ -377,7 +392,7 @@
       <button id="resetAll" class="danger" data-need-conn>恢复出厂设置</button>
     </div>
     <p style="font-size:12px;color:var(--muted);margin:10px 0 0">
-      点表修改会立即保存；模式、占空比、目标转速需要点击“保存配置”。
+      点表修改会立即保存；模式、占空比、目标转速、PID 增益需要点击“保存配置”。
     </p>
   </section>
 
@@ -411,6 +426,10 @@
     dutySlider: $('dutySlider'),
     dutyValue: $('dutyValue'),
     targetInput: $('targetInput'),
+    pidKp: $('pidKp'),
+    pidKi: $('pidKi'),
+    pidKd: $('pidKd'),
+    applyPid: $('applyPid'),
     calSamples: $('calSamples'),
     startCal: $('startCal'),
     calBar: $('calBar'),
@@ -928,6 +947,13 @@
       els.targetInput.value = s.target;
     }
 
+    /* PID 增益回填（正在编辑的输入框不覆盖） */
+    if (typeof s.kp === 'number' && typeof s.ki === 'number' && typeof s.kd === 'number') {
+      if (document.activeElement !== els.pidKp) els.pidKp.value = s.kp;
+      if (document.activeElement !== els.pidKi) els.pidKi.value = s.ki;
+      if (document.activeElement !== els.pidKd) els.pidKd.value = s.kd;
+    }
+
     if (s.cal) {
       const pct = s.cal_total ? Math.round((s.cal_done / s.cal_total) * 100) : 0;
       // 与 fan_cfg.h 默认时序一致：首点 24 秒，之后每点约 13 秒
@@ -1031,6 +1057,18 @@
     refreshSoon();
   });
 
+  els.applyPid.addEventListener('click', () => {
+    const kp = Number(els.pidKp.value);
+    const ki = Number(els.pidKi.value);
+    const kd = Number(els.pidKd.value);
+    if (![kp, ki, kd].every((v) => Number.isFinite(v) && v >= 0 && v <= 100)) {
+      setBanner('PID 增益需要合法参数：kp / ki / kd 均为 0~100 的数值。', 'warn');
+      return;
+    }
+    send(`fan pid ${kp} ${ki} ${kd}`);
+    refreshSoon();
+  });
+
   els.startCal.addEventListener('click', () => {
     let n = Math.round(Number(els.calSamples.value) || 5);
     n = Math.min(10, Math.max(2, n));
@@ -1065,7 +1103,7 @@
   });
 
   els.resetAll.addEventListener('click', () => {
-    if (confirm('确定恢复出厂设置？模式、占空比、目标转速和点表都会重置。')) {
+    if (confirm('确定恢复出厂设置？模式、占空比、目标转速、PID 增益和点表都会重置。')) {
       send('fan reset');
       refreshSoon();
     }
